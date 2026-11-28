@@ -48,6 +48,12 @@ const ENCODING_SAMPLE_SIZE = 64 * 1024 // 64 KB, matches VS Code's guess cap
 const STREAM_HEAD_SIZE = ENCODING_SAMPLE_SIZE // first chunk doubles as the detection sample
 const STREAM_CHUNK_SIZE = 1024 * 1024 // 1 MB per subsequent chunk
 
+/** Whole-file reads decode the entire buffer synchronously and ship it through
+ *  IPC, so the main process is blocked for the duration. A 291 MB APK read this
+ *  way froze the window past Windows' "not responding" threshold. Large files
+ *  must use the streaming API (fs:openStream); the editor already does. */
+const MAX_WHOLE_FILE_READ_BYTES = 32 * 1024 * 1024
+
 /** Byte-order marks, keyed by the normalized encoding name. */
 const BOM_BYTES: Record<string, Buffer> = {
   'utf-8': Buffer.from([0xef, 0xbb, 0xbf]),
@@ -84,6 +90,14 @@ export class FileSystemService {
   private writeStreams = new Map<number, WriteStreamState>()
 
   async readFile(filePath: string): Promise<{ content: string; encoding: string; hasBom: boolean }> {
+    const stats = await fsStat(filePath)
+    if (stats.size > MAX_WHOLE_FILE_READ_BYTES) {
+      const mb = (stats.size / 1024 / 1024).toFixed(1)
+      throw new Error(
+        `文件过大（${mb} MB）：整文件读取上限为 ${MAX_WHOLE_FILE_READ_BYTES / 1024 / 1024} MB，` +
+        '请改用流式打开（编辑器）或分段查看（搜索 / 命令行）。'
+      )
+    }
     const buffer = await fsReadFile(filePath)
     const { encoding, hasBom } = this.detectEncodingInfo(buffer)
     // Whole-buffer reads (global search, revert) cross-check the middle and tail

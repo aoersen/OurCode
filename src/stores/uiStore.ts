@@ -41,10 +41,13 @@ export type SettingsTab =
   | 'mcp'
   | 'claw'
 
-/** 打开设置时的定位目标（channel 只对「功能」tab 里的 Claw 区有意义）。 */
+/** 打开设置时的定位目标（channel 只对「功能」tab 里的 Claw 区有意义）。
+ *  sectionId 用于长页面（如「功能」）里的分区锚点：顶部菜单「扩展 → 插件」
+ *  要直接落到插件卡片，而不是把用户丢在页面顶部自己找。 */
 export interface SettingsTarget {
   tab: SettingsTab
   clawChannel?: ClawChannelId
+  sectionId?: string
 }
 
 /** Left sidebar pages. The activity bar is gone: the sidebar always shows the

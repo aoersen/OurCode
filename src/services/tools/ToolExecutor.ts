@@ -10,6 +10,7 @@ import { truncateToolOutput, ToolOutputLimits, shouldSpill, buildSpillPreview } 
 import { runWithTimeout } from './withTimeout'
 import { redactSecrets, type RedactSecretsOptions } from '@/services/llm/redact'
 import { writeToolPaths } from './writePaths'
+import { toWireToolDefinitions } from './toolNames'
 import { analyzeActionDanger } from '@shared/computerPolicy'
 import type { CuaActionKind } from '@shared/computer'
 
@@ -109,6 +110,10 @@ export class ToolExecutor {
   private bundledMcpServers: Set<string> = new Set()
   /** Dynamic skill tools (skill__<name>) from the workspace skill manager */
   private skillTools: ToolDefinition[] = []
+  /** Provider-facing name → real name for definitions whose name had to be
+   *  rewritten (skill frontmatter / MCP metadata may contain ':', '.' …).
+   *  Never cleared: a mapping stays valid for calls already in flight. */
+  private wireToReal = new Map<string, string>()
   /** Session context for usage attribution (set by the agent loop) */
   private sessionContext: ToolExecuteContext | null = null
   /** Files each session has already seen — read_file successes plus files it
@@ -327,26 +332,43 @@ export class ToolExecutor {
       return true
     })
     const skills = this.skillTools.filter((d) => !filter || filter(d.function.name))
-    // Deterministic order (by tool name) — the exact array is part of the
-    // request sent every turn, and provider prefix caches (OpenAI / DeepSeek /
-    // Anthropic) only hit when it stays byte-identical. Order carries no
-    // meaning for the model, so sorting keeps it stable even when MCP/skill
-    // tool lists reload in a different sequence.
-    return [...defs, ...dynamic, ...skills].sort((a, b) =>
-      a.function.name < b.function.name ? -1 : a.function.name > b.function.name ? 1 : 0
+    // Dynamic names are third-party input — skill frontmatter can carry
+    // `name: stitch::code-to-design`, MCP servers can expose dots — and the
+    // provider rejects the WHOLE request (HTTP 400) when any name falls outside
+    // ^[a-zA-Z0-9_-]+$. Rewrite them at this single wire boundary and remember
+    // the alias so execution still reaches the real tool.
+    // Sorted by real name first so identical tool sets produce a byte-identical
+    // array (provider prefix caches key on it), then rewritten for the wire.
+    const wire = toWireToolDefinitions(
+      [...defs, ...dynamic, ...skills].sort((a, b) =>
+        a.function.name < b.function.name ? -1 : a.function.name > b.function.name ? 1 : 0
+      ),
     )
+    for (const [wireName, realName] of wire.aliases) this.wireToReal.set(wireName, realName)
+    return wire.defs
+  }
+
+  /** Real tool name behind a provider-facing name (identity for legal names). */
+  resolveToolName(toolName: string): string {
+    return this.wireToReal.get(toolName) ?? toolName
+  }
+
+  private resolveToolCall(toolCall: ToolCall): ToolCall {
+    const real = this.wireToReal.get(toolCall.name)
+    return real ? { ...toolCall, name: real } : toolCall
   }
 
   /** Check if a tool requires user approval */
   requiresApproval(toolName: string): boolean {
+    const real = this.resolveToolName(toolName)
     // An MCP server runs third-party code the user installed, so its tools are
     // approval-gated like any other side effect. Only servers that execute the
     // app's own packaged code skip it — otherwise the bundled git MCP would nag
     // on every status check.
-    if (toolName.startsWith('mcp__')) return !this.bundledMcpServers.has(this.mcpServerOf(toolName))
+    if (real.startsWith('mcp__')) return !this.bundledMcpServers.has(this.mcpServerOf(real))
     // Skill tools are read-only (they only load instructions)
-    if (toolName.startsWith('skill__')) return false
-    const tool = this.toolMap.get(toolName)
+    if (real.startsWith('skill__')) return false
+    const tool = this.toolMap.get(real)
     return tool?.requiresApproval ?? false
   }
 
@@ -408,7 +430,10 @@ export class ToolExecutor {
     const previous = activeToolContext
     activeToolContext = ctx
     try {
-      return await this.executeStages(toolCall, ctx)
+      // The model calls the wire (sanitized) name; resolve it back before the
+      // pipeline so guards, approval allowlists, usage stats and routing all
+      // see the real skill / MCP tool name they were written against.
+      return await this.executeStages(this.resolveToolCall(toolCall), ctx)
     } finally {
       activeToolContext = previous
     }
@@ -612,7 +637,10 @@ export class ToolExecutor {
   }
 
   /** Get a preview of what a tool call will do (for approval dialog) */
-  getPreview(toolCall: ToolCall): string {    const args = toolCall.arguments
+  getPreview(raw: ToolCall): string {
+    // Show the real name in approval cards (the model calls the wire name).
+    const toolCall = this.resolveToolCall(raw)
+    const args = toolCall.arguments
     // 电脑操控：审批卡必须说清「操作哪个窗口的什么」，否则用户无从判断。
     if (toolCall.name.startsWith('computer_')) {
       return this.previewComputerCall(toolCall)

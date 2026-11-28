@@ -161,11 +161,14 @@ describe('loadAgentDefinition', () => {
     expect(ra.source).toBe('builtin')
     expect(ra.allowedWritePaths).toEqual(['.ourcode/targemode'])
     expect(ra.tools).toContain('read_file')
+    expect(ra.tools).toContain('web_search')
     expect(ra.tools).not.toContain('delete_file')
 
     const tester = await loadAgentDefinition('tester', 'C:/other-root')
     expect(tester.allowedWritePaths).toBeDefined()
     expect(tester.tools).toContain('run_command')
+    expect(tester.tools).toContain('web_search')
+    expect(tester.tools).toContain('read_url')
     expect(tester.tools).not.toContain('submit_plan')
   })
 
@@ -180,6 +183,7 @@ describe('loadAgentDefinition', () => {
 
     const tmRa = await loadAgentDefinition('tm-requirement-analyst', 'C:/other-root')
     expect(tmRa.allowedWritePaths).toEqual(['.ourcode/targemode'])
+    expect(tmRa.tools).toContain('web_search')
     expect(tmRa.tools).not.toContain('delete_file')
   })
 })
@@ -226,6 +230,31 @@ describe('SubagentGuard — permission isolation', () => {
     const guard = base()
     expect(guard.toolAllowed('skill__code-review')).toBe(true)
     expect(guard.checkCall('skill__code-review', {})).toBeNull()
+  })
+
+  it('always allows read-only web research for company roles', () => {
+    // 老项目里已生成的 tm-*.md 可能没有列出联网工具：员工会话与 tm-* 角色
+    // 仍然可以查证，且不受白名单报错影响。
+    const def: SubAgentDefinition = {
+      name: 'tm-tester',
+      description: '',
+      systemPrompt: 'x',
+      tools: ['read_file'],
+      source: 'builtin',
+    }
+    const worker = new SubagentGuard(def, 'C:/workspace', { workerMode: true })
+    expect(worker.toolAllowed('web_search')).toBe(true)
+    expect(worker.toolAllowed('read_url')).toBe(true)
+    expect(worker.checkCall('web_search', { query: 'electron docs' })).toBeNull()
+
+    const tmSub = new SubagentGuard(def, 'C:/workspace')
+    expect(tmSub.toolAllowed('web_search')).toBe(true)
+    expect(tmSub.checkCall('read_url', { url: 'https://example.com' })).toBeNull()
+
+    // 非公司角色不受此放宽：白名单外照旧拒绝。
+    const plain = new SubagentGuard({ ...def, name: 'code-reviewer' }, 'C:/workspace')
+    expect(plain.toolAllowed('web_search')).toBe(false)
+    expect(plain.checkCall('web_search', { query: 'x' })).toContain('白名单')
   })
 
   it('allows MCP tools that are explicitly allowlisted', () => {

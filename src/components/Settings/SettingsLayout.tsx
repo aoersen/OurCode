@@ -48,6 +48,9 @@ interface SettingsLayoutProps {
   query: string
   onQueryChange: (next: string) => void
   onClose: () => void
+  /** 打开设置时直接滚到某个分区锚点（长页面里的 `id`），例如顶部菜单
+   *  「扩展 → 插件」定位到「功能」tab 的插件卡片。 */
+  scrollToId?: string | null
   footer?: ReactNode
   children: ReactNode
 }
@@ -59,6 +62,7 @@ export default function SettingsLayout({
   query,
   onQueryChange,
   onClose,
+  scrollToId,
   footer,
   children,
 }: SettingsLayoutProps) {
@@ -105,6 +109,21 @@ export default function SettingsLayout({
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 })
   }, [activeTab])
+
+  // 深链到长页面里的某个分区：等目标 tab 渲染完（并让上面「新 tab 回到顶部」
+  // 的复位先跑）再滚动，否则会被复位覆盖。锚点必须在本滚动容器内。
+  useEffect(() => {
+    if (!scrollToId) return
+    const container = scrollRef.current
+    if (!container) return
+    const timer = setTimeout(() => {
+      const el = document.getElementById(scrollToId)
+      if (!el || !container.contains(el)) return
+      const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      el.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' })
+    }, 80)
+    return () => clearTimeout(timer)
+  }, [scrollToId, activeTab])
 
   const focusTab = (key: SettingsTabKey) => {
     onTabChange(key)

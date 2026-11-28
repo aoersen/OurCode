@@ -34,12 +34,18 @@ describe('office/workers: 8 工位动态编制（M4）', () => {
     expect(titleForSlot(3)).toBe('UI 研发')
   })
 
-  it('员工系统提示 = 角色人设 + 员工规则（回报总监/只读子智能体）', async () => {
+  it('员工系统提示 = 角色人设 + 员工规则（回报总监/联网查证/只读子智能体）', async () => {
     const prompt = await buildWorkerSystemPrompt('tm-developer', '你是研发角色人设。')
     expect(prompt).toContain('你是研发角色人设。')
     expect(prompt).toContain('send_message 向总监会话回报')
-    expect(prompt).toContain('readonly: true')
+    expect(prompt).toContain('web_search')
+    expect(prompt).toContain('read_url')
+    expect(prompt).toContain('自动只读')
     expect(prompt).toContain('只与总监对话')
+    // 不允许时间上限：员工按验收标准做到完成。
+    expect(prompt).toContain('任务没有时间上限')
+    expect(prompt).toContain('最多 10 分钟')
+    expect(prompt).toContain('不要因为耗时长')
   })
 
   it('isDevWorker / isTestWorker 按工位池判定', () => {

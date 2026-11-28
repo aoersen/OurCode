@@ -18,6 +18,11 @@ export interface ApiConfigGroup {
   customHeaders: Record<string, string>
   /** Skip TLS certificate verification for this group's host (intranet / self-signed / private CA certs). */
   skipTlsVerify?: boolean
+  /**
+   * 配置总开关。停用后该配置不再出现在模型/提供商选择器中，也不会被自动选中；
+   * 已绑定它的会话仍按原配置继续。缺省（旧数据）视为启用。
+   */
+  enabled?: boolean
   color?: string // Color label for the config group
   sortOrder?: number // smaller = higher priority
   createdAt: number
@@ -374,7 +379,7 @@ export interface UserQuestion {
 export interface ChatError {
   /** HTTP status code when the upstream service returned one */
   code?: number
-  type: 'auth' | 'timeout' | 'network' | 'rate_limit' | 'server' | 'bad_request' | 'unknown'
+  type: 'auth' | 'quota' | 'timeout' | 'network' | 'rate_limit' | 'server' | 'bad_request' | 'unknown'
   /** Localized, user-friendly message shown in the error card */
   message: string
   /** Raw upstream detail (e.g. the JSON error body) — shown in a collapsible area */
@@ -600,8 +605,14 @@ export interface UserPreferences {
   webSearchSearxngUrl?: string
   /** read_url 抓取方式：auto = 本地抽取优先，失败或正文过短时回退 DeepSeek Fetch。 */
   webFetchProvider?: 'auto' | 'local' | 'deepseek'
-  /** 允许 read_url 访问内网/本地地址（默认关闭；会带来 SSRF 风险）。 */
+  /** 允许 read_url 访问内网/本地地址（历史开关；等价于关闭内网拦截，保留兼容）。 */
   webFetchAllowPrivate?: boolean
+  /** read_url 内网地址拦截总开关（默认关闭）。开启后拦截私有/本地地址，
+   *  白名单（webFetchAllowedHosts）内的目标始终放行。 */
+  webFetchBlockEnabled?: boolean
+  /** 内网地址白名单：域名（精确 / `*.example.com` 通配 / `.example.com` 后缀）、
+   *  IP 字面量、CIDR 网段。命中后不再受拦截与 DNS 校验约束。 */
+  webFetchAllowedHosts?: string[]
 }
 
 // Model Info
@@ -659,9 +670,12 @@ export interface LLMRequest {
   messages: LLMMessage[]
   temperature: number
   maxTokens: number
-  topP: number
-  frequencyPenalty: number
-  presencePenalty: number
+  /** top_p。1 是各家默认值，发送前由 LLMClient 统一省略（部分上游把 top_p
+   *  锁死为固定值，显式发 1 会 400）。 */
+  topP?: number
+  /** 频率/存在惩罚。0 即默认值，省略不发送；非 0 才进请求体。 */
+  frequencyPenalty?: number
+  presencePenalty?: number
   stream: boolean
   tools?: ToolDefinition[]
   // Deep thinking (reasoning models); optional so non-chat request builders stay compatible
@@ -854,6 +868,9 @@ export interface AgentTerminalRun {
   command: string
   running: boolean
   exitCode: number | null
+  /** ms epoch when the process was spawned — lets the UI show how long it has
+   *  been running without guessing from first sighting. */
+  startedAt?: number
 }
 
 /** What the main process knows about one pty run — an integrated-terminal tab

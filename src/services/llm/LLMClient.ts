@@ -10,6 +10,7 @@ import { GroqAdapter } from './adapters/GroqAdapter'
 import { buildCacheKey, fetchCachedResponse, shouldCache, storeCachedResponse, CachedResponse } from './responseCache'
 import { classifyLLMError } from './classify'
 import { redactError, redactSecrets, type RedactSecretsOptions } from './redact'
+import { toWireToolName } from '@/services/tools/toolNames'
 import { v4 as uuidv4 } from 'uuid'
 
 const REQUEST_TIMEOUT_MS = 600_000 // 10 min idle (no-data) timeout for LLM streams
@@ -147,12 +148,59 @@ function* replayCached(cached: CachedResponse): Generator<LLMStreamChunk> {
   }
 }
 
+/**
+ * Rewrite every tool name that crosses the wire into the provider alphabet
+ * (^[a-zA-Z0-9_-]+, ≤64 chars). ToolExecutor already sanitizes live
+ * definitions and keeps an alias map for dispatch; this gate also covers
+ * stale history — a tool_calls turn recorded before a skill/MCP server was
+ * renamed would otherwise fail every later request with HTTP 400 even though
+ * the current tools array is clean. Identity on already-legal names.
+ */
+function normalizeWireToolNames(req: LLMRequest): LLMRequest {
+  return {
+    ...req,
+    tools: req.tools?.map((tool) => {
+      const name = toWireToolName(tool.function.name)
+      return name === tool.function.name ? tool : { ...tool, function: { ...tool.function, name } }
+    }),
+    messages: req.messages.map((message) => {
+      if (!message.toolCalls?.length) return message
+      return {
+        ...message,
+        toolCalls: message.toolCalls.map((call) => {
+          const name = toWireToolName(call.function.name)
+          return name === call.function.name ? call : { ...call, function: { ...call.function, name } }
+        }),
+      }
+    }),
+  }
+}
+
+/**
+ * Drop sampling knobs whose value already equals the provider default.
+ * `top_p: 1` is the default for OpenAI-compatible providers, but upstreams
+ * that pin it (some models validate `top_p` at a fixed 0.95) reject an explicit
+ * 1 with HTTP 400. Zero penalties are no-ops everywhere. Omitting also lets
+ * each provider apply its own default (Gemini 0.95, Ollama 0.9) instead of
+ * being overridden by our generic default.
+ */
+function stripDefaultSamplingParams(req: LLMRequest): LLMRequest {
+  const stripped = { ...req }
+  if (stripped.topP !== undefined && stripped.topP >= 1) stripped.topP = undefined
+  if (stripped.frequencyPenalty === 0) stripped.frequencyPenalty = undefined
+  if (stripped.presencePenalty === 0) stripped.presencePenalty = undefined
+  return stripped
+}
+
 export async function* sendLLMRequest(
   req: LLMRequest,
   config: ApiConfigGroup,
   timeoutMs: number = REQUEST_TIMEOUT_MS,
   outerSignal?: AbortSignal,
 ): AsyncGenerator<LLMStreamChunk> {
+  // Normalize before the cache key / wire log so they record what is actually
+  // sent, and so the cache dedupes on the normalized body.
+  req = stripDefaultSamplingParams(normalizeWireToolNames(req))
   const adapter = getAdapter(config.provider, config.apiFormat)
   // Trim stray whitespace/newlines so a pasted key can't silently break auth.
   const safeConfig = { ...config, apiKey: (config.apiKey || '').trim() }

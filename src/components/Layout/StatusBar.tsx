@@ -1,11 +1,12 @@
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { useEditorStore } from '@/stores/editorStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useContextUsage } from '@/hooks/useContextUsage'
 import ContextUsageRing from '@/components/Common/ContextUsageRing'
 import ContextBreakdownPopover from '@/components/ChatPanel/ContextBreakdownPopover'
 import { formatTokenCount } from '@/services/llm/contextUsage'
-import { useConfigStore, setLastModelForGroup } from '@/stores/configStore'
+import { isCurrentModelUnlisted, withCurrentModel } from '@/services/llm/modelList'
+import { useConfigStore, isConfigGroupEnabled, setLastModelForGroup } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useProblemsStore } from '@/stores/problemsStore'
 import { useUpdateStore } from '@/stores/updateStore'
@@ -36,6 +37,8 @@ export default function StatusBar() {
   const activeConfigGroupId = useConfigStore((s) => s.activeConfigGroupId)
   const setActiveConfigGroup = useConfigStore((s) => s.setActiveConfigGroup)
   const activeConfigGroup = useConfigStore((s) => s.configGroups.find((g) => g.id === s.activeConfigGroupId))
+  // 停用的配置不参与切换（设置里的总开关），避免从状态栏把当前组换回停用项。
+  const selectableConfigGroups = configGroups.filter(isConfigGroupEnabled)
   const isLoadingModels = useConfigStore((s) => s.isLoadingModels)
   const modelsError = useConfigStore((s) => s.modelsError)
   const fetchModels = useConfigStore((s) => s.fetchModels)
@@ -168,6 +171,10 @@ export default function StatusBar() {
   )
   const model = activeSession?.model || sessionGroup?.defaultModel || activeConfigGroup?.defaultModel || ''
   const modelInfo = models.find((m) => m.id === model)
+  // Hand-configured ids (relay aliases like `grok/auto`) may not be in the
+  // provider's list — keep the current selection visible as a row.
+  const currentUnlisted = isCurrentModelUnlisted(models, model)
+  const modelChoices = useMemo(() => withCurrentModel(models, model), [models, model])
 
   // Live diagnostics counts (replaces the previously hardcoded 0 / 0)
   const problems = useProblemsStore((s) => s.problems)
@@ -329,7 +336,7 @@ export default function StatusBar() {
         )}
 
         {/* Config group switcher */}
-        {configGroups.length > 0 && (
+        {selectableConfigGroups.length > 0 && (
           <div className="relative" ref={configMenuRef}>
             <button
               className="flex items-center gap-1 opacity-90 hover:opacity-100 cursor-pointer px-1 rounded hover:bg-nova-hover max-w-[140px]"
@@ -345,7 +352,7 @@ export default function StatusBar() {
             </button>
             {showConfigMenu && (
               <div className="absolute bottom-full right-0 mb-1 glass-panel rounded-lg py-1 min-w-[160px] z-50 max-h-[240px] overflow-y-auto">
-                {configGroups.map((g) => (
+                {selectableConfigGroups.map((g) => (
                   <button
                     key={g.id}
                     className={`w-full text-left px-3 py-1.5 text-xs hover:bg-nova-accent/15 flex items-center gap-2 ${
@@ -380,7 +387,7 @@ export default function StatusBar() {
                 style={{ background: model ? '#4ade80' : 'rgba(148,163,184,0.5)' }}
               />
               <span className="truncate max-w-[140px]">
-                {modelInfo?.alias?.trim() || model.split('/').pop() || t('chat.selectModel')}
+                {modelInfo?.alias?.trim() || model || t('chat.selectModel')}
               </span>
               <span className="text-[11px] opacity-50">▾</span>
             </button>
@@ -439,10 +446,16 @@ export default function StatusBar() {
                   </>
                 )}
 
-                {models.length > 0 &&
-                  models
+                {modelChoices.length > 0 &&
+                  modelChoices
                     .slice()
                     .sort((a, b) => {
+                      // The not-listed current model stays first — it is the
+                      // one the next request will use.
+                      if (currentUnlisted) {
+                        if (a.id === model) return -1
+                        if (b.id === model) return 1
+                      }
                       if (a.isFavorite && !b.isFavorite) return -1
                       if (!a.isFavorite && b.isFavorite) return 1
                       return a.id.localeCompare(b.id)
@@ -450,6 +463,7 @@ export default function StatusBar() {
                     .map((m) => (
                       <button
                         key={m.id}
+                        title={m.id === model && currentUnlisted ? t('models.notListedHint') : undefined}
                         className={`w-full text-left px-3 py-1.5 text-xs hover:bg-nova-accent/15 flex items-center gap-2 ${
                           m.id === model ? 'text-nova-accent font-semibold' : 'text-nova-text-secondary'
                         }`}
@@ -468,7 +482,7 @@ export default function StatusBar() {
                       >
                         {m.id === model && <span className="text-[10px]">✓</span>}
                         {m.isFavorite && <span className="text-[10px]">⭐</span>}
-                        <span className="truncate">{m.alias?.trim() || m.id.split('/').pop() || m.id}</span>
+                        <span className="truncate">{m.alias?.trim() || m.id}</span>
                       </button>
                     ))}
               </div>

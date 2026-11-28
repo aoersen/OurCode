@@ -19,6 +19,8 @@ export default function ErrorCard({ error, onRetry }: ErrorCardProps) {
   const t = useI18n()
   const [showDetail, setShowDetail] = useState(false)
   const isAuth = error.type === 'auth'
+  const isQuota = error.type === 'quota'
+  const needsConfig = isAuth || isQuota
 
   return (
     <div className="bg-red-500/10 border border-red-500/40 rounded-lg p-4 text-sm space-y-2.5">
@@ -40,10 +42,14 @@ export default function ErrorCard({ error, onRetry }: ErrorCardProps) {
       {/* Friendly explanation */}
       <p className="text-nova-text-muted leading-relaxed text-xs">{error.message}</p>
 
-      {/* Action button: fix the key config / retry (blue primary, per design) */}
-      {(isAuth || onRetry) && (
-        <div className="pt-1">
-          {isAuth ? (
+      {/* Action buttons: fix the key config / retry (blue primary, per design).
+          Auth/quota errors keep the settings CTA primary, but also offer Retry:
+          once the key or network is fixed in another tab (or the IP allowlist
+          is updated upstream) the user must be able to re-run the same turn
+          without leaving the conversation. */}
+      {(needsConfig || onRetry) && (
+        <div className="pt-1 flex flex-wrap items-center gap-2">
+          {needsConfig && (
             <button
               onClick={() => openSettings()}
               className="inline-flex items-center gap-2 bg-nova-accent hover:bg-nova-accent/85 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors"
@@ -51,12 +57,17 @@ export default function ErrorCard({ error, onRetry }: ErrorCardProps) {
               <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
               </svg>
-              {t('chat.errorGoSettings')}
+              {isQuota ? t('chat.errorGoConfigGroup') : t('chat.errorGoSettings')}
             </button>
-          ) : onRetry ? (
+          )}
+          {onRetry && (
             <button
               onClick={onRetry}
-              className="inline-flex items-center gap-2 bg-nova-accent hover:bg-nova-accent/85 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors"
+              className={
+                needsConfig
+                  ? 'inline-flex items-center gap-2 text-red-300 hover:text-red-200 border border-red-500/40 hover:bg-red-500/10 text-xs font-medium px-3 py-1.5 rounded-lg transition-colors'
+                  : 'inline-flex items-center gap-2 bg-nova-accent hover:bg-nova-accent/85 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition-colors'
+              }
             >
               <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <polyline points="23 4 23 10 17 10" />
@@ -64,7 +75,7 @@ export default function ErrorCard({ error, onRetry }: ErrorCardProps) {
               </svg>
               {t('chat.errorRetry')}
             </button>
-          ) : null}
+          )}
         </div>
       )}
 

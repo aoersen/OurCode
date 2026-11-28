@@ -9,7 +9,7 @@ import * as pty from 'node-pty'
 import picomatch from 'picomatch'
 import { AppUpdater } from './services/app-updater'
 import { ClawManager } from './services/claw-manager'
-import type { ClawChannelConfig, ClawChannelId, ClawGatewayEvent, ClawAgentState, OfficeSnapshot, OfficeInstructionRequest, OfficeInstructionResult, WorkspaceCheckpoint, WorkspaceRestoreResult, WorkspaceDiffEntry } from '../shared/types'
+import type { ClawChannelConfig, ClawChannelId, ClawGatewayEvent, ClawAgentState, OfficeSnapshot, OfficeInstructionRequest, OfficeInstructionResult, WorkspaceCheckpoint, WorkspaceRestoreResult, WorkspaceDiffEntry, AgentTerminalRun } from '../shared/types'
 import { isClawChannelId, CLAW_CHANNEL_IDS } from '../shared/claw'
 import { FileSystemService } from './services/file-system'
 import { FileIndexService } from './services/file-index'
@@ -560,6 +560,8 @@ interface TerminalSession {
   exitCode: number | null
   /** Command line an agent run was started with (shown as the tab title) */
   command: string
+  /** ms epoch when the pty was spawned (task panel shows elapsed time) */
+  startedAt: number
 }
 const terminals = new Map<string, TerminalSession>()
 
@@ -1278,10 +1280,22 @@ function registerIpcHandlers(): void {
       watchBatches.set(root, batch)
     }
     const current = batch
+    // One IPC message per changed path is fine for a normal edit, but a build /
+    // unzip / checkout can create thousands of files per tick. Sending each path
+    // synchronously saturates the renderer's event loop (and the file-index
+    // callbacks behind it) until the window stops painting. Above the cap, send
+    // one "the tree changed" signal instead — the renderer refreshes the root.
+    const MAX_FILE_EVENTS_PER_FLUSH = 200
     const flush = (): void => {
       current.timer = null
       const changed = Array.from(current.pending)
       current.pending.clear()
+      if (changed.length > MAX_FILE_EVENTS_PER_FLUSH) {
+        broadcast('fs:fileChanged', root)
+        // Root is a directory, so the index debounces this into one rebuild.
+        fileIndex.onFileChanged(root)
+        return
+      }
       for (const changedPath of changed) {
         broadcast('fs:fileChanged', changedPath)
         // Keep the in-memory codebase index fresh (single-file edits update in
@@ -1910,6 +1924,7 @@ function registerIpcHandlers(): void {
       chars: 0,
       exitCode: null,
       command: '',
+      startedAt: Date.now(),
     }
 
     term.onData((data) => {
@@ -1988,6 +2003,7 @@ function registerIpcHandlers(): void {
       chars: 0,
       exitCode: null,
       command,
+      startedAt: Date.now(),
     }
     term.onData((data) => {
       captureOutput(session, data)
@@ -2026,7 +2042,7 @@ function registerIpcHandlers(): void {
   /** Agent runs in start order — the renderer treats this as the truth, so the
    *  list survives a window reload (the processes live here, not there). */
   ipcMain.handle('term:list', () => {
-    const listed: { id: string; command: string; running: boolean; exitCode: number | null }[] = []
+    const listed: AgentTerminalRun[] = []
     for (const [id, session] of terminals) {
       if (session.owner !== 'agent') continue
       listed.push({
@@ -2034,6 +2050,7 @@ function registerIpcHandlers(): void {
         command: session.command,
         running: session.exitCode === null,
         exitCode: session.exitCode,
+        startedAt: session.startedAt,
       })
     }
     return listed
@@ -2234,14 +2251,22 @@ function registerIpcHandlers(): void {
     if (typeof url !== 'string' || !url) return { ok: false, error: '无效的 URL' }
     const timeoutMs = Math.min(Math.max(Number(options?.timeoutMs) || 15_000, 1_000), 60_000)
     const maxBytes = Math.min(Math.max(Number(options?.maxBytes) || 2 * 1024 * 1024, 64 * 1024), 8 * 1024 * 1024)
-    // The private-network escape hatch is a persisted user preference, never a
+    // Address interception is a persisted user preference, never a
     // renderer-supplied flag: a compromised renderer must not be able to point
     // read_url at localhost or the cloud metadata endpoint.
-    const allowPrivate = store.getPreferences().webFetchAllowPrivate === true
+    const prefs = store.getPreferences()
+    const allowPrivate = prefs.webFetchAllowPrivate === true
+    const allowedHosts = Array.isArray(prefs.webFetchAllowedHosts)
+      ? prefs.webFetchAllowedHosts.filter((entry): entry is string => typeof entry === 'string')
+      : []
     const result = await fetchPage(url, {
       timeoutMs,
       maxBytes,
       allowPrivate,
+      // 拦截开关默认关闭（代理 fake-IP / 内网地址开箱可用）；历史开关
+      // 「允许访问内网地址」仍等价于关闭拦截。
+      blockPrivate: !allowPrivate && prefs.webFetchBlockEnabled === true,
+      allowedHosts,
     })
     return {
       ok: result.ok,
@@ -2262,7 +2287,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('web:fetchHosted', async (_event, input: HostedFetchInput) => {
     if (!input || typeof input !== 'object') return { ok: false, error: '无效的抓取请求' }
-    return fetchHosted(input)
+    // Allowlist comes from persisted preferences, never from the renderer.
+    const prefs = store.getPreferences()
+    const allowedHosts = Array.isArray(prefs.webFetchAllowedHosts)
+      ? prefs.webFetchAllowedHosts.filter((entry): entry is string => typeof entry === 'string')
+      : []
+    return fetchHosted({ ...input, allowedHosts })
   })
 
   // ───────────────────── LLM HTTP bridge (chat / model lists) ─────────────────────
@@ -2484,7 +2514,15 @@ function registerIpcHandlers(): void {
   }
 
   ipcMain.handle('checkpoint:list', async (_event, sessionId: string) => {
-    return store.getCheckpoints(sessionId)
+    // Metadata only: pre-image contents are fetched on demand (see
+    // checkpoint:fileContent). A long-lived profile stores hundreds of MB of
+    // them, and shipping the whole list on every session switch froze the UI.
+    return store.getCheckpointSummaries(sessionId)
+  })
+
+  ipcMain.handle('checkpoint:fileContent', async (_event, checkpointId: string, filePath: string) => {
+    if (typeof checkpointId !== 'string' || typeof filePath !== 'string') return null
+    return store.getCheckpointFileContent(checkpointId, filePath)
   })
 
   ipcMain.handle('checkpoint:create', async (_event, checkpoint: any) => {
@@ -2495,7 +2533,10 @@ function registerIpcHandlers(): void {
     for (const f of checkpoint.files || []) {
       if (f?.path) assertPathWritable(f.path)
     }
-    return store.addCheckpoint(checkpoint)
+    store.addCheckpoint(checkpoint)
+    // Echo only an acknowledgement — returning the stored checkpoint would ship
+    // the whole pre-image back to the renderer a second time.
+    return { ok: true }
   })
 
   ipcMain.handle('checkpoint:delete', async (_event, sessionId: string) => {
@@ -2525,13 +2566,9 @@ function registerIpcHandlers(): void {
   // into the reverted-files record, so the revert can be undone later via
   // checkpoint:restore (恢复).
   ipcMain.handle('checkpoint:revert', async (_event, checkpointId: string) => {
-    const allSessions = store.getSessions()
-    let target: import('../shared/types').Checkpoint | null = null
-    for (const session of allSessions) {
-      const list = store.getCheckpoints(session.id)
-      const found = list.find((c) => c.id === checkpointId)
-      if (found) { target = found; break }
-    }
+    // Direct id lookup — the old path loaded every session (and every message
+    // of every session) just to find one checkpoint row.
+    const target = store.getCheckpoint(checkpointId)
     if (!target) return { ok: false, error: '检查点不存在' }
 
     let restored = 0

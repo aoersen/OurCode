@@ -14,6 +14,7 @@
  */
 
 import { listSkills, buildSkillIndex } from '@/services/skills/skillManager'
+import { BINARY_FILE_RE, looksBinaryText } from './binary'
 
 const SOURCE_EXTENSIONS = '*.ts,*.tsx,*.js,*.jsx,*.mjs,*.cjs,*.py,*.go,*.rs,*.java,*.kt,*.c,*.cpp,*.h,*.hpp,*.cs,*.rb,*.php,*.swift,*.vue,*.svelte,*.html,*.css,*.scss,*.json,*.yaml,*.yml,*.sql,*.sh,*.md,*.toml,*.ini'
 
@@ -152,6 +153,7 @@ export async function retrieveRelevantContext(
       const nameHits = await window.electronAPI.searchFiles(rootPath, keywords[0])
       for (const p of nameHits.slice(0, 10)) {
         if (DOC_FILE_RE.test(p)) continue // 笔记/文档只在显式点名时才带
+        if (BINARY_FILE_RE.test(p)) continue // 二进制/图片没有可读片段
         matches.push({ path: p, score: 10 })
       }
     } catch { /* ignore */ } finally {
@@ -209,15 +211,20 @@ export async function retrieveRelevantContext(
   for (const m of matches) {
     if (lines.length >= MAX_CONTEXT_FILES) break
     if (seenPaths.has(m.path)) continue
+    // 二进制文件（含用户显式 @ 的）不提供任何可读内容：读了只会把乱码灌进
+    // 本轮 prompt（见 BINARY_FILE_RE 的注释）。
+    if (BINARY_FILE_RE.test(m.path)) continue
     seenPaths.add(m.path)
 
     if (m.content != null) {
+      if (looksBinaryText(m.content)) continue
       const line = `- ${m.path}:${m.line}: ${m.content.slice(0, 160)}`
       bytes += line.length
       if (bytes > MAX_CONTEXT_BYTES) break
       lines.push(line)
     } else {
       const snippet = await readFileSnippet(m.path)
+      if (snippet === null) continue // 无后缀的二进制文件，靠内容嗅探发现
       const line = snippet
         ? `- ${m.path}\n${snippet}`
         : `- ${m.path}`
@@ -242,10 +249,12 @@ export async function retrieveRelevantContext(
   return text
 }
 
-/** Read the first ~40 lines of a file as a snippet */
-async function readFileSnippet(path: string): Promise<string> {
+/** Read the first ~40 lines of a file as a snippet. Returns null for binary
+ *  content — mojibake tells the model nothing and burns the whole budget. */
+async function readFileSnippet(path: string): Promise<string | null> {
   try {
     const { content } = await window.electronAPI.readFile(path)
+    if (looksBinaryText(content)) return null
     const lines = content.split('\n').slice(0, 40)
     return lines.map((l, i) => `  ${i + 1}: ${l}`).join('\n').slice(0, 1200)
   } catch {

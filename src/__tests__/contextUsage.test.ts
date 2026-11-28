@@ -15,7 +15,7 @@ import {
   CONTEXT_CRITICAL_RATIO,
   type ContextUsageSession,
 } from '@/services/llm/contextUsage'
-import { estimateContextTokens } from '@/stores/chatStore'
+import { estimateContextTokens, estimateSessionHistoryTokens, estimateRequestViewHistoryTokens } from '@/stores/chatStore'
 import { rememberStablePrefixTokens, clearStablePrefixTokens } from '@/services/llm/contextBreakdown'
 import { DEFAULT_CONTEXT_WINDOW } from '@/services/llm/modelDefaults'
 
@@ -85,9 +85,10 @@ describe('computeContextUsage', () => {
     expect(usage.window).toBe(DEFAULT_CONTEXT_WINDOW)
   })
 
-  it('uses exactly the same token total as the request path (no second algorithm)', () => {
+  it('uses the request-view total before a provider baseline exists (no second algorithm)', () => {
     const s = withUserMessage(30_000)
     expect(computeContextUsage(s).used).toBe(estimateContextTokens(s))
+    expect(computeContextUsage(s).used).toBe(estimateSessionHistoryTokens(s.messages))
   })
 
   it('rounds the percentage and clamps it to 100 on a provider overshoot', () => {
@@ -159,6 +160,71 @@ describe('computeContextUsage', () => {
     // Baseline already contains system+tools → used is the baseline, untouched.
     expect(measured.used).toBe(12_000)
     expect(measured.segments.system).toBe(5000)
+  })
+
+  it('describes the request view (compacted write bodies) as history once a baseline exists', () => {
+    rememberStablePrefixTokens('s-test', 5000)
+    const longBody = 'x'.repeat(20_000)
+    const rounds = Array.from({ length: 10 }, (_, i) => ({
+      role: 'assistant' as const,
+      content: '',
+      toolCalls: [{ id: `t${i}`, name: 'write_file', arguments: { path: `C:/p/f${i}.ts`, content: longBody } }],
+    }))
+    const stored = estimateSessionHistoryTokens(rounds)
+    const requestView = estimateRequestViewHistoryTokens(rounds)
+    const usage = computeContextUsage(session({
+      messages: rounds,
+      lastContextTokens: 100_000,
+      lastContextMessageCount: rounds.length,
+    }))
+    expect(usage.source).toBe('real')
+    // The two oldest file bodies never leave this machine any more — history
+    // must mirror the request, not the raw stored transcript.
+    expect(usage.segments.history).toBe(requestView)
+    expect(usage.segments.history).toBeLessThan(stored - 8_000)
+    const sum = usage.segments.system + usage.segments.summary + usage.segments.history + usage.segments.other
+    expect(sum).toBe(usage.used)
+
+    // Before the first provider response the same request view is the basis of
+    // `used` — a restart must not show the stored transcript's inflated number
+    // and then "drop" on the first real response.
+    const estimated = computeContextUsage(session({ messages: rounds }))
+    expect(estimated.source).toBe('estimated')
+    expect(estimated.used).toBe(requestView + 5_000)
+    expect(estimated.segments.history).toBe(requestView)
+  })
+
+  it('never lets the segment legend claim more than the real total', () => {
+    rememberStablePrefixTokens('s-test', 5000)
+    const longBody = 'x'.repeat(20_000)
+    const rounds = Array.from({ length: 20 }, (_, i) => ({
+      role: 'assistant' as const,
+      content: '',
+      toolCalls: [{ id: `t${i}`, name: 'write_file', arguments: { path: `C:/p/f${i}.ts`, content: longBody } }],
+    }))
+    // Provider says the request was 30k: the stored-transcript estimate (≈100k)
+    // must be clamped so the legend can never show history > used.
+    const usage = computeContextUsage(session({
+      messages: rounds,
+      lastContextTokens: 30_000,
+      lastContextMessageCount: rounds.length,
+    }))
+    expect(usage.used).toBe(30_000)
+    expect(usage.segments.history).toBe(25_000)
+    expect(usage.segments.other).toBe(0)
+    const sum = usage.segments.system + usage.segments.summary + usage.segments.history + usage.segments.other
+    expect(sum).toBe(usage.used)
+
+    // Pathological stale prefix: even system+summary are trimmed to the total.
+    const tiny = computeContextUsage(session({
+      messages: rounds,
+      lastContextTokens: 1_000,
+      lastContextMessageCount: rounds.length,
+    }))
+    expect(tiny.used).toBe(1_000)
+    expect(tiny.segments.system).toBe(1_000)
+    expect(tiny.segments.history).toBe(0)
+    expect(tiny.segments.system + tiny.segments.summary + tiny.segments.history + tiny.segments.other).toBe(tiny.used)
   })
 
   it('drops the percentage after compaction (summary replaces the pre-boundary history)', () => {

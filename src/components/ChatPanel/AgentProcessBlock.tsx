@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChatMessage as ChatMessageType } from '@/types'
 import { useChatStore } from '@/stores/chatStore'
 import { useI18n } from '@/i18n/useI18n'
@@ -11,6 +11,7 @@ import {
   pendingToolsOf,
   summarizeProcess,
 } from './processView'
+import { registerExpandedBlock } from './processFoldController'
 
 interface AgentProcessBlockProps {
   /** 同一气泡（turn）内全部 assistant 消息，按真实轮次顺序排列 */
@@ -90,6 +91,20 @@ export default function AgentProcessBlock({ messages, sessionId, defaultExpanded
     return () => clearInterval(timer)
   }, [foldedWhileRunning])
 
+  const setExpanded = useCallback((next: boolean) => {
+    userToggledRef.current = true
+    rememberFoldChoice(turnKey, next)
+    setIsExpanded(next)
+  }, [turnKey])
+  const collapse = useCallback(() => setExpanded(false), [setExpanded])
+  // 展开期间登记到悬浮「收起」控制器：长块不用滚到块底部才能收起；由悬浮
+  // 按钮收起同样记为用户手势，之后的运行不再自动展开。没有过程内容时不登记
+  // （此时块渲染为空，登记只会让悬浮按钮收起一个看不见的块）。
+  useEffect(() => {
+    if (!isExpanded || !hasProcess) return
+    return registerExpandedBlock(collapse)
+  }, [isExpanded, hasProcess, collapse])
+
   if (!hasProcess) return null
 
   const status = describeProcessStatus({
@@ -100,13 +115,7 @@ export default function AgentProcessBlock({ messages, sessionId, defaultExpanded
   })
   const toolElapsed = foldedWhileRunning ? elapsedSinceStart(pendingTools, now) : 0
 
-  const setExpanded = (next: boolean) => {
-    userToggledRef.current = true
-    rememberFoldChoice(turnKey, next)
-    setIsExpanded(next)
-  }
   const toggle = () => setExpanded(!isExpanded)
-  const collapse = () => setExpanded(false)
 
   return (
     <div className="text-sm">

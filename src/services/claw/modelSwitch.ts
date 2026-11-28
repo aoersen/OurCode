@@ -9,7 +9,7 @@
  * （同一个数字员工，同一个大脑）。
  */
 import { useClawStore } from '@/stores/clawStore'
-import { useConfigStore } from '@/stores/configStore'
+import { isConfigGroupEnabled, useConfigStore } from '@/stores/configStore'
 import type { ApiConfigGroup } from '@/types'
 
 /** 拉取某组可用模型 id 列表（含默认模型；拉取失败时退化为默认模型）。 */
@@ -22,12 +22,15 @@ export async function listGroupModelIds(group: ApiConfigGroup): Promise<string[]
   }
 }
 
-/** 当前组 id（AgentState → IDE 当前组 → 第一个组）。 */
+/** 当前组 id（AgentState → IDE 当前组 → 第一个启用组）。 */
 export function currentGroupId(): string {
   const st = useClawStore.getState().agentState
   const cfg = useConfigStore.getState()
   const groups = cfg.configGroups ?? []
-  return st?.configGroupId?.trim() || cfg.activeConfigGroupId || groups[0]?.id || ''
+  return st?.configGroupId?.trim()
+    || cfg.activeConfigGroupId
+    || groups.find(isConfigGroupEnabled)?.id
+    || ''
 }
 
 /**
@@ -35,8 +38,11 @@ export function currentGroupId(): string {
  */
 export async function switchClawModel(modelId: string): Promise<string> {
   const cfg = useConfigStore.getState()
-  const groups = cfg.configGroups ?? []
-  if (groups.length === 0) return '没有可用的 API 配置组，无法切换模型'
+  const allGroups = cfg.configGroups ?? []
+  if (allGroups.length === 0) return '没有可用的 API 配置组，无法切换模型'
+  // 自动跨组解析只看启用中的配置；停用项即使包含该模型也不参与选择。
+  const groups = allGroups.filter(isConfigGroupEnabled)
+  if (groups.length === 0) return '没有启用的 API 配置组，请先在 设置→API 配置 启用一个'
   const activeGroup = currentGroupId()
   const hits: Array<{ group: ApiConfigGroup; ids: string[] }> = []
   for (const g of groups) {

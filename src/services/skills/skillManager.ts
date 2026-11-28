@@ -21,6 +21,7 @@
  * (category 'skill').
  */
 import type { ToolDefinition } from '@/services/tools/types'
+import { toWireToolName } from '@/services/tools/toolNames'
 import { isSkillEnabled } from '@/services/skills/skillRegistry'
 import { BUILTIN_SKILLS } from '@/services/skills/builtinSkills'
 import { useUIStore } from '@/stores/uiStore'
@@ -452,8 +453,12 @@ export async function listImportableSkills(scope: 'global' | 'project', projectR
 export async function buildSkillIndex(rootOverride?: string): Promise<string> {
   const skills = await listSkills(false, rootOverride)
   if (skills.length === 0) return ''
-  const lines = skills.map((s) => `- ${s.name}: ${s.description || '(无描述)'}`)
-  return `\n\n<available_skills>\n以下技能可用。当任务涉及某项技能时，调用对应的 skill__<name> 工具加载其完整说明，并严格遵循其中的步骤。\n${lines.join('\n')}\n</available_skills>`
+  // List the EXACT tool name the model can call, not the raw frontmatter name:
+  // a skill named `stitch::code-to-design` is exposed as the provider-legal
+  // `skill__stitch__code-to-design` (see tools/toolNames.ts). Showing the raw
+  // name here invites a tool call the provider never declared.
+  const lines = skills.map((s) => `- ${toWireToolName(`skill__${s.name}`)}: ${s.description || '(无描述)'}`)
+  return `\n\n<available_skills>\n以下技能可用。当任务涉及某项技能时，调用下表中对应的工具（行首即工具名）加载其完整说明，并严格遵循其中的步骤。\n${lines.join('\n')}\n</available_skills>`
 }
 
 /** Full skill content (frontmatter stripped) for the skill__<name> tool result */

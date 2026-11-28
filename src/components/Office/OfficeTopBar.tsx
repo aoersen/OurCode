@@ -11,7 +11,7 @@ import { useChatStore } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
 import { humanBadge } from '@/services/targetMode/goalChecklist'
-import { getBudgetUsage, initBudgetTracking, parseBudgetLimitInput, setBudgetLimit } from '@/services/targetMode/budget'
+import { DEFAULT_PROJECT_BUDGET_LIMIT, getBudgetUsage, initBudgetTracking, parseBudgetLimitInput, setBudgetLimit } from '@/services/targetMode/budget'
 import { roleLabel } from '@/services/office/mapping'
 import { useGoalChecklist } from './useGoalChecklist'
 import { useThrottledValue } from '@/utils/useThrottledValue'
@@ -45,7 +45,7 @@ export default function OfficeTopBar() {
   const { summary, status: liveStatus } = useGoalChecklist(rootPath, !!activeSessionId, activeSessionId)
   const badge = humanBadge(liveStatus, summary?.coverage ?? null)
   // 预算（5s 轮询刷新上限/消耗；页面首次挂载即初始化追踪）
-  const [usage, setUsage] = useState(() => ({ used: 0, limit: 2_000_000 }))
+  const [usage, setUsage] = useState(() => ({ used: 0, limit: DEFAULT_PROJECT_BUDGET_LIMIT }))
   useEffect(() => {
     if (!activeSessionId) return
     const cs = useChatStore.getState()
@@ -77,8 +77,11 @@ export default function OfficeTopBar() {
     return [...map.entries()].sort((a, b) => b[1] - a[1])
   }, [subagentProgress, activeSessionId])
 
-  const ratio = usage.limit > 0 ? usage.used / usage.limit : 0
+  const unlimited = usage.limit <= 0
+  const ratio = unlimited ? 0 : usage.used / usage.limit
   const budgetColor = ratio >= 1 ? '#DC2626' : ratio >= 0.8 ? '#D97706' : '#334155'
+  // 无上限时按「已用总量」分摊角色条，而不是按 1 token 分母把每根条都拉满。
+  const roleBase = unlimited ? Math.max(usage.used, 1) : Math.max(usage.limit, 1)
 
   const [popOpen, setPopOpen] = useState(false)
   const popRef = useRef<HTMLDivElement>(null)
@@ -115,8 +118,8 @@ export default function OfficeTopBar() {
     for (const id of [...state.runningSessionIds]) state.stopGeneration(id)
   }
 
-  // 预算上限编辑：解析「2m / 2000000 / 1.5m」等输入，持久化到 budget.md 并
-  // 立即生效（下次续跑门控读的就是新上限）。此前上限只能手改 budget.md——
+  // 预算上限编辑：解析「30m / 30000000 / 0 = 无上限」等输入，持久化到 budget.md
+  // 并立即生效（下次派发/续跑读的就是新上限）。此前上限只能手改 budget.md——
   // 用户在这里改才是产品该有的入口。
   const [limitInput, setLimitInput] = useState('')
   const saveLimit = () => {
@@ -133,7 +136,9 @@ export default function OfficeTopBar() {
         setLimitInput('')
         useUIStore
           .getState()
-          .showNotification(t('office.budgetSaved', { limit: fmtTokens(parsed) }), 'success')
+          .showNotification(t('office.budgetSaved', {
+            limit: parsed === 0 ? t('office.budgetUnlimited') : fmtTokens(parsed),
+          }), 'success')
       } else {
         useUIStore.getState().showNotification(t('office.budgetSaveFail'), 'error')
       }
@@ -199,7 +204,7 @@ export default function OfficeTopBar() {
           }}
         >
           {t('office.budget')} <b style={{ color: budgetColor, fontWeight: 600 }}>{fmtTokens(usage.used)}</b>
-          /{fmtTokens(usage.limit)} ▾
+          /{unlimited ? t('office.budgetUnlimited') : fmtTokens(usage.limit)} ▾
         </button>
 
         {popOpen && (
@@ -225,7 +230,7 @@ export default function OfficeTopBar() {
                 />
               </div>
               <span className="text-xs whitespace-nowrap" style={{ fontFamily: "'JetBrains Mono', ui-monospace, Consolas, monospace", color: budgetColor }}>
-                {Math.round(ratio * 100)}%
+                {unlimited ? t('office.budgetUnlimited') : `${Math.round(ratio * 100)}%`}
               </span>
             </div>
             <div className="flex items-center gap-2 mb-2.5">
@@ -253,6 +258,9 @@ export default function OfficeTopBar() {
                 {t('office.budgetSave')}
               </button>
             </div>
+            <div className="text-[11px] mb-2.5" style={{ color: MONO.t3 }}>
+              {t('office.budgetUnlimitedHint')}
+            </div>
             {roleUsage.length === 0 ? (
               <div className="text-xs" style={{ color: MONO.t3 }}>{t('office.budgetNoRoles')}</div>
             ) : (
@@ -267,8 +275,8 @@ export default function OfficeTopBar() {
                       <div
                         className="h-full rounded-full"
                         style={{
-                          width: `${Math.min((tokens / Math.max(usage.limit, 1)) * 100, 100)}%`,
-                          background: tokens / Math.max(usage.limit, 1) >= 0.4 ? '#D97706' : '#0058BC',
+                          width: `${Math.min((tokens / roleBase) * 100, 100)}%`,
+                          background: tokens / roleBase >= 0.4 ? '#D97706' : '#0058BC',
                         }}
                       />
                     </div>

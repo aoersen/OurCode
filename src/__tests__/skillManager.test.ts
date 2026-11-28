@@ -91,6 +91,9 @@ describe('skill index + tool definitions', () => {
     expect(index).toContain('design')
     expect(index).toContain('设计系统规范')
     expect(index).toContain('skill__')
+    // The index lists the exact callable tool name (what the provider accepts),
+    // not a bare frontmatter name the model would have to build by hand.
+    expect(index).toContain('- skill__design:')
   })
 
   it('exposes each skill as a skill__<name> dynamic tool', async () => {

@@ -1,8 +1,10 @@
 import { useState, useMemo, lazy, Suspense } from 'react'
-import { useConfigStore, setLastModelForGroup } from '@/stores/configStore'
+import { useConfigStore, isConfigGroupEnabled, setLastModelForGroup } from '@/stores/configStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
 import { getKnownContextWindow } from '@/services/llm/modelDefaults'
+import { isCurrentModelUnlisted, withCurrentModel } from '@/services/llm/modelList'
+import { useI18n } from '@/i18n/useI18n'
 
 const ModelCompareView = lazy(() => import('./ModelCompareView'))
 
@@ -28,10 +30,13 @@ const PROVIDER_COLORS: Record<string, string> = {
 const tint = (color: string, percent: number) => `color-mix(in srgb, ${color} ${percent}%, transparent)`
 
 export default function ModelSelector() {
+  const t = useI18n()
   const models = useConfigStore((s) => s.models)
   const isLoadingModels = useConfigStore((s) => s.isLoadingModels)
   const modelsError = useConfigStore((s) => s.modelsError)
   const configGroups = useConfigStore((s) => s.configGroups)
+  // 设置里停用的配置不进入提供商下拉：停用即「不参与新选择」。
+  const enabledConfigGroups = useMemo(() => configGroups.filter(isConfigGroupEnabled), [configGroups])
   const activeConfigGroupId = useConfigStore((s) => s.activeConfigGroupId)
   const setActiveConfigGroup = useConfigStore((s) => s.setActiveConfigGroup)
   const fetchModels = useConfigStore((s) => s.fetchModels)
@@ -65,19 +70,35 @@ export default function ModelSelector() {
   // curated table → catalog; fall back for models not in the current list.
   const currentModelContext = models.find((m) => m.id === currentModel)?.contextWindow
     ?? getKnownContextWindow(currentModel)
+  // The session's model may be a hand-configured id the provider does not list
+  // (relay aliases like `grok/auto`). Show it as a row anyway so the current
+  // choice is visible and re-selectable instead of silently missing.
+  const currentUnlisted = isCurrentModelUnlisted(models, currentModel)
+  const sourceModels = useMemo(
+    () => withCurrentModel(models, currentModel),
+    [models, currentModel]
+  )
 
   // Filter models of the currently selected provider
   const filteredModels = useMemo(() => {
-    let result = [...models]
+    let result = [...sourceModels]
     if (freeOnly) result = result.filter((m) => m.isFree)
     if (showFavorites) result = result.filter((m) => m.isFavorite)
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase()
       result = result.filter((m) => m.id.toLowerCase().includes(q) || (m.alias && m.alias.toLowerCase().includes(q)))
     }
-    result.sort((a, b) => { if (a.isFavorite && !b.isFavorite) return -1; if (!a.isFavorite && b.isFavorite) return 1; return a.id.localeCompare(b.id) })
+    result.sort((a, b) => {
+      if (currentUnlisted) {
+        if (a.id === currentModel) return -1
+        if (b.id === currentModel) return 1
+      }
+      if (a.isFavorite && !b.isFavorite) return -1
+      if (!a.isFavorite && b.isFavorite) return 1
+      return a.id.localeCompare(b.id)
+    })
     return result
-  }, [models, freeOnly, searchQuery, showFavorites])
+  }, [sourceModels, freeOnly, searchQuery, showFavorites, currentUnlisted, currentModel])
 
   // Favorite models (for horizontal quick-access strip)
   const favoriteModels = useMemo(() => models.filter((m) => m.isFavorite), [models])
@@ -168,10 +189,20 @@ export default function ModelSelector() {
                 去设置添加配置
               </button>
             </div>
+          ) : enabledConfigGroups.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 px-4 py-6 text-center">
+              <div className="text-xs font-medium text-nova-text-primary">所有 API 配置都已停用</div>
+              <div className="text-[11px] text-nova-text-muted">在设置里打开至少一个配置的开关后即可选择模型</div>
+              <button
+                onClick={() => { setShowProviderMenu(false); openSettings() }}
+                className="mt-1 px-3 py-1.5 text-[11px] bg-nova-accent text-white rounded-lg hover:opacity-90 transition-opacity">
+                去设置启用配置
+              </button>
+            </div>
           ) : (
             <div className="py-1">
               <div className="text-[11px] font-semibold text-nova-text-muted uppercase tracking-wider px-3 py-1.5">选择 API 配置（提供商）</div>
-              {configGroups.map((g) => {
+              {enabledConfigGroups.map((g) => {
                 const active = g.id === activeConfigGroupId
                 return (
                   <button key={g.id} onClick={() => handleProviderSelect(g.id)}
@@ -285,7 +316,14 @@ export default function ModelSelector() {
 
                     {/* Info */}
                     <div className="flex-1 min-w-0">
-                      <div className="text-[12px] font-medium text-nova-text-primary truncate">{model.alias || model.id}</div>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[12px] font-medium text-nova-text-primary truncate">{model.alias || model.id}</span>
+                        {model.id === currentModel && currentUnlisted && (
+                          <span title={t('models.notListedHint')} className="shrink-0 text-[10px] px-1 py-0.5 rounded bg-amber-500/15 text-amber-500">
+                            {t('models.configuredTag')}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-nova-text-muted">{provider}</div>
                     </div>
 

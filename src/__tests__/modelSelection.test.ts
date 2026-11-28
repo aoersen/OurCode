@@ -1,0 +1,186 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+
+// Each fetchModels call parks here so tests control when/with what it settles.
+const requests: Array<{ group: string; resolve: (ids: string[]) => void; reject: (err: Error) => void }> = []
+
+vi.mock('@/services/llm/LLMClient', () => ({
+  fetchModels: vi.fn((group: { id: string }) => new Promise<string[]>((resolve, reject) => {
+    requests.push({ group: group.id, resolve, reject })
+  })),
+  sendLLMRequest: vi.fn(),
+}))
+
+const saveConfigGroup = vi.fn(async (group: unknown) => group)
+const deleteConfigGroup = vi.fn(async () => {})
+vi.stubGlobal('window', { electronAPI: { saveConfigGroup, deleteConfigGroup } })
+
+import {
+  getLastModelForGroup,
+  setLastModelForGroup,
+  useConfigStore,
+} from '@/stores/configStore'
+import { isCurrentModelUnlisted, withCurrentModel } from '@/services/llm/modelList'
+import type { ApiConfigGroup, ModelInfo } from '@/types'
+
+function makeGroup(id: string, defaultModel = '', provider = 'custom'): ApiConfigGroup {
+  return {
+    id,
+    name: id,
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    systemPrompt: '',
+    defaultModel,
+    provider,
+    customHeaders: {},
+    createdAt: 0,
+    updatedAt: 0,
+  } as ApiConfigGroup
+}
+
+/** Functioning in-memory localStorage (the global stub in vitest.setup is a no-op). */
+function memoryStorage() {
+  const map = new Map<string, string>()
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, String(value)) },
+    removeItem: (key: string) => { map.delete(key) },
+    clear: () => { map.clear() },
+    key: () => null,
+    length: 0,
+  }
+}
+
+let errorSpy: ReturnType<typeof vi.spyOn>
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', memoryStorage())
+  requests.length = 0
+  saveConfigGroup.mockClear()
+  errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  useConfigStore.setState({
+    configGroups: [makeGroup('A'), makeGroup('B')],
+    activeConfigGroupId: 'A',
+    models: [],
+    modelsCache: {},
+    isLoadingModels: false,
+    modelsError: null,
+    customModels: [],
+    favoriteModelIds: [],
+  })
+})
+
+afterEach(() => {
+  errorSpy.mockRestore()
+})
+
+const modelIds = () => useConfigStore.getState().models.map((m) => m.id)
+
+describe('fetchModels 的加载状态', () => {
+  it('切到有缓存的提供商后，旧请求完成也不会把 spinner 永久留在屏幕上', async () => {
+    useConfigStore.setState({ modelsCache: { B: { models: ['b-model'], timestamp: Date.now() } } })
+
+    const inflight = useConfigStore.getState().fetchModels('A')
+    expect(useConfigStore.getState().isLoadingModels).toBe(true)
+
+    // Provider switch with a warm cache: answered synchronously, list is B's.
+    useConfigStore.getState().setActiveConfigGroup('B')
+    expect(modelIds()).toEqual(['b-model'])
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+
+    // A's late response is superseded: it must not overwrite B's list or
+    // re-raise the spinner.
+    requests.find((r) => r.group === 'A')!.resolve(['a-model'])
+    await inflight
+    expect(modelIds()).toEqual(['b-model'])
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+  })
+
+  it('成功拉取后写入列表、清 loading、记录缓存', async () => {
+    const inflight = useConfigStore.getState().fetchModels('A')
+    expect(useConfigStore.getState().isLoadingModels).toBe(true)
+
+    requests[0].resolve(['m1', 'm2'])
+    await inflight
+    expect(modelIds()).toEqual(['m1', 'm2'])
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+    expect(useConfigStore.getState().modelsError).toBe(null)
+    expect(useConfigStore.getState().modelsCache.A?.models).toEqual(['m1', 'm2'])
+  })
+
+  it('失败后清 loading 并给出错误，而不是一直转圈', async () => {
+    const inflight = useConfigStore.getState().fetchModels('A')
+    requests[0].reject(new Error('boom'))
+    await inflight
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+    expect(useConfigStore.getState().modelsError).toBe('boom')
+  })
+
+  it('同一组并发请求以最新一次为准，旧响应不覆盖新列表', async () => {
+    const first = useConfigStore.getState().fetchModels('A')
+    const second = useConfigStore.getState().fetchModels('A')
+
+    requests[1].resolve(['new'])
+    await second
+    expect(modelIds()).toEqual(['new'])
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+
+    requests[0].resolve(['old'])
+    await first
+    expect(modelIds()).toEqual(['new'])
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+  })
+
+  it('删除使用中的配置后，旧列表不会留在新配置组的标题下', async () => {
+    useConfigStore.setState({
+      models: [{ id: 'deleted-provider-model', name: 'deleted-provider-model', isFree: false, isFavorite: false }],
+      modelsCache: { B: { models: ['b-model'], timestamp: Date.now() } },
+      isLoadingModels: true,
+    })
+
+    await useConfigStore.getState().deleteConfigGroup('A')
+
+    expect(useConfigStore.getState().activeConfigGroupId).toBe('B')
+    expect(modelIds()).toEqual(['b-model'])
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+  })
+})
+
+describe('withCurrentModel', () => {
+  const listed: ModelInfo[] = [
+    { id: 'glm-5.3', name: 'glm-5.3', isFree: false, isFavorite: false },
+  ]
+
+  it('接口没返回的当前模型补一行，并保留已知规格', () => {
+    const result = withCurrentModel(listed, 'grok/auto')
+    expect(result.map((m) => m.id)).toEqual(['grok/auto', 'glm-5.3'])
+    expect(result[0].name).toBe('grok/auto')
+  })
+
+  it('已在列表中时原样返回；空 id 不做任何事', () => {
+    expect(withCurrentModel(listed, 'glm-5.3')).toBe(listed)
+    expect(withCurrentModel(listed, '')).toBe(listed)
+  })
+
+  it('isCurrentModelUnlisted 只在缺失时返回 true', () => {
+    expect(isCurrentModelUnlisted(listed, 'grok/auto')).toBe(true)
+    expect(isCurrentModelUnlisted(listed, 'glm-5.3')).toBe(false)
+    expect(isCurrentModelUnlisted(listed, '')).toBe(false)
+  })
+})
+
+describe('改默认模型时清理记住的选择', () => {
+  it('默认模型变化后，旧的选择不再压过新默认值', async () => {
+    setLastModelForGroup('A', 'old-pick')
+    expect(getLastModelForGroup('A')).toBe('old-pick')
+
+    await useConfigStore.getState().updateConfigGroup('A', { defaultModel: 'new-model' })
+    expect(getLastModelForGroup('A')).toBe('')
+    expect(useConfigStore.getState().configGroups.find((g) => g.id === 'A')?.defaultModel).toBe('new-model')
+  })
+
+  it('只改名称等其它字段时保留记住的选择', async () => {
+    setLastModelForGroup('A', 'old-pick')
+    await useConfigStore.getState().updateConfigGroup('A', { name: 'renamed' })
+    expect(getLastModelForGroup('A')).toBe('old-pick')
+  })
+})

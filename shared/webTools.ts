@@ -72,6 +72,9 @@ export interface HostedFetchInput {
   url: string
   apiKey?: string
   baseUrl?: string
+  /** 内网白名单（主进程注入，渲染进程传入的值会被覆盖）。云抓取仍拒绝
+   *  未列入白名单的内网目标——「本机允许访问」不等于「愿意把内网地址发给云端」。 */
+  allowedHosts?: string[]
 }
 
 export interface HostedFetchResult {

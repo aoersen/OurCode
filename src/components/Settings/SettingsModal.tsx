@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react'
 
 import { useUIStore } from '@/stores/uiStore'
-import { useConfigStore, ConnectionStep, ConnectionTestResult } from '@/stores/configStore'
+import { useConfigStore, isConfigGroupEnabled, getLastModelForGroup, ConnectionStep, ConnectionTestResult } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useShortcutStore, ShortcutPreset } from '@/stores/shortcutStore'
@@ -52,6 +52,21 @@ const THEME_COLOR_PRESETS = ['#2563eb', '#7c5cbf', '#059669', '#e11d48', '#f59e0
 const CONFIG_COLORS = [
   '#6C9EFF', '#B77CFF', '#4ADE80', '#FB923C', '#F87171', '#FACC15', '#2DD4BF', '#F472B6',
 ]
+
+/** 白名单文本框 → 条目数组：按行拆分、去空行与注释、大小写去重。 */
+function parseHostList(text: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const entry = line.trim()
+    if (!entry || entry.startsWith('#')) continue
+    const key = entry.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(entry)
+  }
+  return out
+}
 
 /** Only these wire formats are offered as explicit overrides. */
 const FORMAT_ORDER: EndpointFormat[] = ['openai', 'responses', 'anthropic']
@@ -190,7 +205,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
 export default function SettingsModal() {
   const {
     configGroups, activeConfigGroupId, models,
-    loadConfigGroups, createConfigGroup, updateConfigGroup,
+    loadConfigGroups, createConfigGroup, updateConfigGroup, setConfigGroupEnabled,
     deleteConfigGroup, fetchModelsForGroup, testConnectionGroup,
     upsertCustomModel, removeCustomModel, customModels,
   } = useConfigStore()
@@ -213,6 +228,16 @@ export default function SettingsModal() {
   useEffect(() => {
     if (settingsTarget) setActiveTab(settingsTarget.tab)
   }, [settingsTarget])
+  // 分区深链（顶部「扩展 → 插件」）只在打开后定位一次：滚完就清掉本地目标，
+  // 否则用户切走再切回同一个 tab 时会被反复拽回该分区。
+  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null)
+  useEffect(() => {
+    const sectionId = isSettingsOpen ? settingsTarget?.sectionId ?? null : null
+    if (!sectionId) return
+    setPendingScrollId(sectionId)
+    const timer = setTimeout(() => setPendingScrollId(null), 1000)
+    return () => clearTimeout(timer)
+  }, [isSettingsOpen, settingsTarget])
   const [editingGroup, setEditingGroup] = useState<Partial<ApiConfigGroup> | null>(null)
   const [isCreating, setIsCreating] = useState(false)
 
@@ -227,7 +252,7 @@ export default function SettingsModal() {
   })
   // Text fields are drafts saved on blur: saving on every keystroke races the
   // async preference write and can drop a neighbouring field's edit.
-  const [webDraft, setWebDraft] = useState({ apiKey: '', baseUrl: '', searxngUrl: '' })
+  const [webDraft, setWebDraft] = useState({ apiKey: '', baseUrl: '', searxngUrl: '', allowedHosts: '' })
 
   useEffect(() => {
     if (!isSettingsOpen) return
@@ -235,6 +260,7 @@ export default function SettingsModal() {
       apiKey: preferences.webSearchDeepseekApiKey || '',
       baseUrl: preferences.webSearchDeepseekBaseUrl || '',
       searxngUrl: preferences.webSearchSearxngUrl || '',
+      allowedHosts: (preferences.webFetchAllowedHosts || []).join('\n'),
     })
     setWebTest({ state: 'idle', message: '' })
     // Refresh the drafts when the modal opens; preference changes are made by
@@ -396,8 +422,29 @@ export default function SettingsModal() {
     if (!(editingGroup.baseUrl || '').trim()) { setTestError('请填写 API 基础 URL'); return }
     const nameExists = configGroups.some((g) => g.name === editingGroup.name && g.id !== editingGroup.id)
     if (nameExists) { setTestError('配置名称已存在'); return }
+    const previous = !isCreating && editingGroup.id
+      ? configGroups.find((g) => g.id === editingGroup.id)
+      : undefined
+    const previousDefault = (previous?.defaultModel || '').trim()
+    const previousLast = previous ? getLastModelForGroup(previous.id) : ''
+    const nextDefault = (editingGroup.defaultModel || '').trim()
     if (isCreating) { await createConfigGroup(editingGroup) }
     else if (editingGroup.id) { await updateConfigGroup(editingGroup.id, editingGroup) }
+
+    // Unused conversations were seeded from the previous default (or the model
+    // remembered from an earlier pick). Editing the default must reach them,
+    // otherwise the composer chip and the first request keep the old model and
+    // the new default looks ignored. Explicit picks for an unused conversation
+    // are preserved.
+    if (previous && editingGroup.id && nextDefault && nextDefault !== previousDefault) {
+      const chat = useChatStore.getState()
+      for (const session of chat.sessions) {
+        if (session.configGroupId !== previous.id || session.messages.length > 0) continue
+        const current = (session.model || '').trim()
+        if (current && current !== previousDefault && current !== previousLast) continue
+        chat.updateSessionModel(session.id, nextDefault, previous.id)
+      }
+    }
     setEditingGroup(null)
     setIsCreating(false)
     resetEditorState()
@@ -438,6 +485,12 @@ export default function SettingsModal() {
       setIsCreating(false)
       resetEditorState()
     }
+  }
+
+  /** 列表里的总开关：立即落库，并同步编辑中的草稿，避免随后「保存配置」把开关状态写回旧值。 */
+  const handleToggleGroupEnabled = async (group: ApiConfigGroup, next: boolean) => {
+    await setConfigGroupEnabled(group.id, next)
+    setEditingGroup((prev) => (prev && prev.id === group.id ? { ...prev, enabled: next } : prev))
   }
 
   const handleFetchModels = async () => {
@@ -590,29 +643,48 @@ export default function SettingsModal() {
           {configGroups.length === 0 ? (
             <p className={`${T_META} px-1 py-1`}>还没有配置，从下方选择一个提供商开始创建。</p>
           ) : (
-            configGroups.map((group) => {
-              const active = group.id === activeConfigGroupId
-              const selected = !isCreating && editingGroup?.id === group.id
-              return (
-                <button
-                  key={group.id}
-                  type="button"
-                  onClick={() => openSavedGroup(group)}
-                  className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
-                    selected
-                      ? 'border-accent-40 bg-accent-10'
-                      : 'border-transparent hover:border-nova-border hover:bg-nova-hover'
-                  }`}
-                >
-                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: group.color || '#6C9EFF' }} />
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-[13px] leading-[18px] font-medium text-nova-text-primary">{group.name}</span>
-                    <span className={`${T_META} truncate font-mono`}>{group.baseUrl}</span>
-                  </span>
-                  {active && <SettingsBadge tone="accent">使用中</SettingsBadge>}
-                </button>
-              )
-            })
+            <>
+              <p className={`${T_META} px-1 pb-0.5`}>开关可停用配置；停用后不会出现在模型选择中。</p>
+              {configGroups.map((group) => {
+                const active = group.id === activeConfigGroupId
+                const selected = !isCreating && editingGroup?.id === group.id
+                const enabled = isConfigGroupEnabled(group)
+                return (
+                  <div
+                    key={group.id}
+                    className={`flex items-center gap-1 rounded-lg border pr-1.5 transition-colors ${
+                      selected
+                        ? 'border-accent-40 bg-accent-10'
+                        : 'border-transparent hover:border-nova-border hover:bg-nova-hover'
+                    } ${enabled ? '' : 'opacity-60'}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openSavedGroup(group)}
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left"
+                    >
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: group.color || '#6C9EFF' }} />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-[13px] leading-[18px] font-medium text-nova-text-primary">{group.name}</span>
+                        <span className={`${T_META} truncate font-mono`}>{group.baseUrl}</span>
+                      </span>
+                      {active && <SettingsBadge tone="accent">使用中</SettingsBadge>}
+                      {!enabled && <SettingsBadge>已停用</SettingsBadge>}
+                    </button>
+                    <SettingsSwitch
+                      label={`${enabled ? '停用' : '启用'}配置 ${group.name}`}
+                      title={
+                        enabled
+                          ? '停用后该配置不会出现在模型/提供商选择中，也不会被自动选中（已开始的会话不受影响）'
+                          : '启用后可在模型/提供商选择中使用该配置'
+                      }
+                      checked={enabled}
+                      onChange={(next) => { void handleToggleGroupEnabled(group, next) }}
+                    />
+                  </div>
+                )
+              })}
+            </>
           )}
         </div>
 
@@ -1364,13 +1436,31 @@ export default function SettingsModal() {
           }
         />
         <SettingRow
-          label="允许访问内网地址"
-          desc="仅影响 read_url 的本地抓取；开启后存在 SSRF 风险，默认关闭"
+          label="内网地址拦截"
+          desc="默认关闭：read_url 可访问任意地址（含 127.0.0.1 / 内网 / 云元数据，存在 SSRF 风险）。开启后只拦截白名单之外的私有/本地地址"
           right={
             <SettingsSwitch
-              label="允许访问内网地址"
-              checked={preferences.webFetchAllowPrivate === true}
-              onChange={(v) => savePreferences({ webFetchAllowPrivate: v })}
+              label="内网地址拦截"
+              checked={preferences.webFetchBlockEnabled === true}
+              // 开启拦截时清掉历史「允许访问内网地址」，否则那个旧开关会继续
+              // 让全部地址放行，界面显示与真实行为不一致。
+              onChange={(v) => savePreferences({ webFetchBlockEnabled: v, ...(v ? { webFetchAllowPrivate: false } : {}) })}
+            />
+          }
+        />
+        <SettingRow
+          label="内网白名单"
+          desc="每行一条：example.com（精确）、*.example.com（含子域）、.example.com（仅子域）、10.66.1.72、198.18.0.0/15。命中后不受拦截与 DNS 校验限制（本机代理 fake-IP 可加 198.18.0.0/15）"
+          stacked
+          right={
+            <SettingsTextarea
+              label="内网白名单"
+              className="min-h-[92px]"
+              spellCheck={false}
+              placeholder={'*.internal.corp\n10.66.1.72\n198.18.0.0/15'}
+              value={webDraft.allowedHosts}
+              onChange={(e) => setWebDraft((draft) => ({ ...draft, allowedHosts: e.target.value }))}
+              onBlur={() => savePreferences({ webFetchAllowedHosts: parseHostList(webDraft.allowedHosts) })}
             />
           }
         />
@@ -1659,6 +1749,7 @@ export default function SettingsModal() {
         query={query}
         onQueryChange={setQuery}
         onClose={closeSettings}
+        scrollToId={pendingScrollId}
         footer={
           <div className="flex items-center justify-between gap-2">
             <span className={T_META}>{appVersion ? `版本 ${appVersion}` : 'OurCode IDE'}</span>

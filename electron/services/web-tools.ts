@@ -376,9 +376,12 @@ export async function fetchHosted(input: HostedFetchInput): Promise<HostedFetchR
   if (!raw) return { ok: false, error: 'URL 不能为空' }
 
   try {
-    // Never ship intranet URLs to the hosted service; this also mirrors the
-    // public-only rule used by the local fetcher.
-    await assertPublicHttpUrl(raw)
+    // Never ship intranet URLs to the hosted service; this mirrors the
+    // public-only rule used by the local fetcher. Allowlist entries pass so a
+    // fake-IP proxy answer (public domain → 198.18.x) is not misread as an
+    // intranet target. The local interception switch intentionally does NOT
+    // apply here: sending an internal URL to a third party is a separate act.
+    await assertPublicHttpUrl(raw, { allowedHosts: input.allowedHosts })
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : '无效的 URL' }
   }

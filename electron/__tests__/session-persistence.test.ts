@@ -194,6 +194,80 @@ describe.skipIf(!sqliteUsable)('SQLiteStore session persistence', () => {
     expect(asst.toolResults![0].finishedAt).toBe(2350)
   })
 
+  it('round-trips tool_call_id on standalone tool messages', () => {
+    store.saveSession(makeSession({
+      messages: [
+        {
+          id: 'a1', role: 'assistant', content: '', sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1000,
+          toolCalls: [{ id: 'call-1', name: 'read_file', arguments: { path: 'C:/p/a.ts' } }],
+        },
+        {
+          id: 't1', role: 'tool', content: 'file body', sortOrder: 1, contextFiles: [], tokenCount: 0, createdAt: 1001,
+          toolCallId: 'call-1',
+        },
+      ],
+    }))
+    const loaded = store.getSessions().find((s) => s.id === 'sess-1')!
+    // Without this id the request sanitizer drops the tool message (and the
+    // assistant's tool_calls with it) after every restart.
+    expect(loaded.messages.find((m) => m.id === 't1')?.toolCallId).toBe('call-1')
+  })
+
+  it('backfills tool_call_id for rows written before the column existed', () => {
+    store.saveSession(makeSession({
+      messages: [
+        {
+          id: 'a1', role: 'assistant', content: '', sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1000,
+          toolCalls: [{ id: 'call-1', name: 'read_file', arguments: { path: 'C:/p/a.ts' } }],
+        },
+        {
+          id: 't1', role: 'tool', content: 'file body', sortOrder: 1, contextFiles: [], tokenCount: 0, createdAt: 1001,
+          toolCallId: 'call-1',
+        },
+      ],
+    }))
+    // Legacy row: the migration adds the column with '', so the pairing has to be
+    // recovered from the assistant round at load time.
+    const legacy = new Database(join(root, 'data', 'ourcode.db'))
+    legacy.prepare("UPDATE chat_messages SET tool_call_id = '' WHERE id = 't1'").run()
+    legacy.close()
+
+    const reopened = new SQLiteStore(root)
+    try {
+      const loaded = reopened.getSessions().find((s) => s.id === 'sess-1')!
+      expect(loaded.messages.find((m) => m.id === 't1')?.toolCallId).toBe('call-1')
+    } finally {
+      reopened.close()
+    }
+  })
+
+  it('does not let a save with no id wipe a stored tool_call_id', () => {
+    store.saveSession(makeSession({
+      messages: [
+        {
+          id: 'a1', role: 'assistant', content: '', sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1000,
+          toolCalls: [{ id: 'call-1', name: 'read_file', arguments: { path: 'C:/p/a.ts' } }],
+        },
+        {
+          id: 't1', role: 'tool', content: 'file body', sortOrder: 1, contextFiles: [], tokenCount: 0, createdAt: 1001,
+          toolCallId: 'call-1',
+        },
+      ],
+    }))
+    // Simulate an older renderer re-saving the message without the id.
+    store.saveSession(makeSession({
+      messages: [
+        {
+          id: 'a1', role: 'assistant', content: '', sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1000,
+          toolCalls: [{ id: 'call-1', name: 'read_file', arguments: { path: 'C:/p/a.ts' } }],
+        },
+        { id: 't1', role: 'tool', content: 'file body', sortOrder: 1, contextFiles: [], tokenCount: 0, createdAt: 1001 },
+      ],
+    }))
+    const loaded = store.getSessions().find((s) => s.id === 'sess-1')!
+    expect(loaded.messages.find((m) => m.id === 't1')?.toolCallId).toBe('call-1')
+  })
+
   it('migrates old-schema databases by adding the two new columns', async () => {
     // Build a DB with the OLD chat_sessions schema (no new columns), insert a
     // row, then open it with SQLiteStore — migrateTables must add the columns
@@ -372,6 +446,36 @@ describe.skipIf(!sqliteUsable)('SQLiteStore session persistence', () => {
       store.getSessions()
       const after = store.db.prepare("SELECT compaction_in_progress FROM chat_sessions WHERE id = 'sess-1'").get() as any
       expect(after.compaction_in_progress).toBe(0)
+    })
+  })
+
+  describe('checkpoint payloads', () => {
+    it('serves the list without contents and one pre-image on demand', () => {
+      store.saveSession(makeSession())
+      store.addCheckpoint({
+        id: 'cp-1',
+        sessionId: 'sess-1',
+        createdAt: 123,
+        label: 'edit_file → a.ts',
+        files: [
+          { path: 'E:/p/a.ts', content: 'OLD CONTENT', existed: true },
+          { path: 'E:/p/b.ts', content: '', existed: false, snapshotFailed: true },
+        ],
+      })
+
+      // What the renderer receives: no file contents (they used to add up to
+      // hundreds of MB per session switch).
+      const [summary] = store.getCheckpointSummaries('sess-1')
+      expect(summary.files).toEqual([
+        { path: 'E:/p/a.ts', content: '', existed: true },
+        { path: 'E:/p/b.ts', content: '', existed: false, snapshotFailed: true },
+      ])
+
+      // The main process still has the full pre-image for revert/diff.
+      expect(store.getCheckpoint('cp-1')?.files[0].content).toBe('OLD CONTENT')
+      expect(store.getCheckpointFileContent('cp-1', 'E:/p/a.ts')).toBe('OLD CONTENT')
+      expect(store.getCheckpointFileContent('cp-1', 'E:/p/missing.ts')).toBeNull()
+      expect(store.getCheckpoint('nope')).toBeNull()
     })
   })
 })

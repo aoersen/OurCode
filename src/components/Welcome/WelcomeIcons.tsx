@@ -130,3 +130,37 @@ export function InfoIcon({ className = 'w-3.5 h-3.5' }: IconProps) {
     </svg>
   )
 }
+
+export function StarIcon({ className = 'w-3.5 h-3.5', filled = false }: IconProps & { filled?: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill={filled ? 'currentColor' : 'none'}
+      stroke="currentColor"
+      strokeWidth="1.4"
+      className={`${BASE} ${className}`}
+      aria-hidden
+    >
+      <path d="M8 2.5l1.72 3.5 3.85.56-2.79 2.72.66 3.84L8 11.3l-3.44 1.82.66-3.84L2.43 6.56l3.85-.56L8 2.5z" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function RefreshIcon({ className = 'w-3.5 h-3.5' }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" className={`${BASE} ${className}`} aria-hidden>
+      <path d="M13.2 8a5.2 5.2 0 1 1-1.53-3.68" strokeLinecap="round" />
+      <path d="M13.4 2.6v2.9h-2.9" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function SlidersIcon({ className = 'w-3.5 h-3.5' }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" className={`${BASE} ${className}`} aria-hidden>
+      <path d="M2.6 5.2h6M11.4 5.2h2M2.6 10.8h2M7.4 10.8h6" strokeLinecap="round" />
+      <circle cx="9.9" cy="5.2" r="1.5" />
+      <circle cx="6.1" cy="10.8" r="1.5" />
+    </svg>
+  )
+}

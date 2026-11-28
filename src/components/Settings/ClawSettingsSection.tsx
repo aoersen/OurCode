@@ -7,7 +7,7 @@ import ClawAccessControlEditor from '@/components/Claw/ClawAccessControlEditor'
 import ClawChannelIcon from '@/components/Claw/ClawChannelIcon'
 import ClawConnectionPanel from '@/components/Claw/ClawConnectionPanel'
 import { useClawStore } from '@/stores/clawStore'
-import { useConfigStore } from '@/stores/configStore'
+import { useConfigStore, isConfigGroupEnabled } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { ClawAccessPolicy, ClawChannelConfig, ModelInfo } from '@/types'
@@ -55,7 +55,9 @@ export default function ClawSettingsSection() {
   const workspaceDir = preferences.clawWorkspaceDir ?? ''
   const approvalMode = agentState?.approvalMode ?? preferences.clawApprovalMode ?? 'approve'
   const groupIdPref = agentState?.configGroupId ?? preferences.clawConfigGroupId ?? ''
-  const selectedGroup = configGroups.find((g) => g.id === groupIdPref) ?? configGroups[0]
+  const selectedGroup = configGroups.find((g) => g.id === groupIdPref)
+    ?? configGroups.find(isConfigGroupEnabled)
+    ?? configGroups[0]
   const selectedGroupId = selectedGroup?.id
   const modelIdPref = agentState?.modelId ?? preferences.clawModelId ?? ''
   const agentWorkspace = agentState?.currentWorkspace || agentState?.sandboxPath || ''

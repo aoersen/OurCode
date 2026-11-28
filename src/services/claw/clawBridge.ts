@@ -25,7 +25,7 @@ import { clawChannelMeta } from '@shared/claw'
 import { useChatStore } from '@/stores/chatStore'
 import type { ChatState } from '@/stores/chatStore'
 import { useClawStore } from '@/stores/clawStore'
-import { getLastModelForGroup, useConfigStore } from '@/stores/configStore'
+import { getLastModelForGroup, isConfigGroupEnabled, useConfigStore } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
 import type { ClawAgentState, ClawChannelId, ClawGatewayEvent, ClawInboundEvent } from '@/types'
 import { IS_OFFICE } from '@/utils/windowMode'
@@ -135,7 +135,10 @@ export function resolveClawConfig(): { configGroupId: string; modelId: string | 
   const prefGroup = st?.configGroupId?.trim() || prefs.clawConfigGroupId?.trim()
   const prefGroupValid = Boolean(prefGroup && groups.some((g) => g.id === prefGroup))
   const configGroupId =
-    (prefGroupValid ? prefGroup : '') || config.activeConfigGroupId || groups[0]?.id || ''
+    (prefGroupValid ? prefGroup : '')
+    || config.activeConfigGroupId
+    || groups.find(isConfigGroupEnabled)?.id
+    || ''
   // 模型偏好只在显式组仍存在时生效：组被删除后回退到别的组时，旧组的模型
   // 绑新组的密钥必然 401（见 chatStore.updateSessionConfigGroup 的 rebinding 注释）。
   const modelId = prefGroupValid ? st?.modelId?.trim() || prefs.clawModelId?.trim() || null : null
@@ -387,7 +390,7 @@ async function runCommand(channel: ClawChannelId, contactId: string, raw: string
     case 'model': {
       if (!rest) {
         const groups = useConfigStore.getState().configGroups ?? []
-        const groupId = st?.configGroupId?.trim() || useConfigStore.getState().activeConfigGroupId || groups[0]?.id
+        const groupId = st?.configGroupId?.trim() || useConfigStore.getState().activeConfigGroupId || groups.find(isConfigGroupEnabled)?.id
         const group = groups.find((g) => g.id === groupId)
         if (!group) {
           ack(channel, contactId, '没有可用的 API 配置组。请先在 设置→API 配置 添加')
@@ -413,7 +416,7 @@ async function runCommand(channel: ClawChannelId, contactId: string, raw: string
     case 'group': {
       const groups = useConfigStore.getState().configGroups ?? []
       if (!rest) {
-        ack(channel, contactId, `用法：/group <组名或ID>。可用组：${groups.map((g) => g.name).join('、') || '（无）'}`)
+        ack(channel, contactId, `用法：/group <组名或ID>。可用组：${groups.map((g) => `${g.name}${isConfigGroupEnabled(g) ? '' : '（已停用）'}`).join('、') || '（无）'}`)
         return true
       }
       const g = groups.find((x) => x.id === rest || x.name === rest)

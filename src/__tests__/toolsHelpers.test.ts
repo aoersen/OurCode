@@ -10,14 +10,20 @@ vi.mock('@/stores/uiStore', () => ({
   useUIStore: { getState: () => ({ rootPath: '' }) },
 }))
 
-import { multiEditFile, editFile, readMultipleFiles } from '../services/tools/helpers'
+import { multiEditFile, editFile, readFile, readMultipleFiles } from '../services/tools/helpers'
 
 /** In-memory file system stub (same shape as toolExecutorGuard.test.ts) */
 const fs = new Map<string, string>()
+/** Optional size override (for the large-file guard test). */
+const fileSizes = new Map<string, number>()
 const electronAPI = {
   readFile: vi.fn(async (p: string) => {
     if (!fs.has(p)) throw new Error(`ENOENT: ${p}`)
     return { content: fs.get(p)! }
+  }),
+  stat: vi.fn(async (p: string) => {
+    if (!fs.has(p)) throw new Error(`ENOENT: ${p}`)
+    return { size: fileSizes.get(p) ?? fs.get(p)!.length, isFile: true }
   }),
   writeFile: vi.fn(async (p: string, content: string) => {
     fs.set(p, content)
@@ -190,5 +196,51 @@ describe('readMultipleFiles', () => {
   it('rejects empty paths', async () => {
     const res = await readMultipleFiles([])
     expect(res).toContain('Error')
+  })
+})
+
+describe('readFile guards', () => {
+  beforeEach(() => {
+    fs.clear()
+    fileSizes.clear()
+    electronAPI.readFile.mockClear()
+    electronAPI.stat.mockClear()
+  })
+
+  it('reads small text files with line numbers', async () => {
+    fs.set('C:/proj/a.ts', 'one\ntwo')
+    const res = await readFile('C:/proj/a.ts')
+    expect(res).toBe('1: one\n2: two')
+  })
+
+  it('rejects binary extensions without reading the file', async () => {
+    fs.set('C:/proj/app.apk', 'MZ')
+    const res = await readFile('C:/proj/app.apk')
+    expect(res).toContain('二进制')
+    expect(electronAPI.readFile).not.toHaveBeenCalled()
+  })
+
+  it('rejects huge files before decoding them', async () => {
+    fs.set('C:/proj/huge.log', 'small stub')
+    fileSizes.set('C:/proj/huge.log', 300 * 1024 * 1024)
+    const res = await readFile('C:/proj/huge.log')
+    expect(res).toContain('文件过大')
+    expect(electronAPI.readFile).not.toHaveBeenCalled()
+  })
+
+  it('still pages a file that only contains replacement characters', async () => {
+    // Extension is text-like, so only the content check can catch it.
+    fs.set('C:/proj/blob.txt', '\ufffd\ufffd\ufffd\ufffd\ufffd')
+    const res = await readFile('C:/proj/blob.txt')
+    expect(res).toContain('疑似二进制')
+  })
+
+  it('readMultipleFiles reports a rejected file inline', async () => {
+    fs.set('C:/proj/a.ts', 'ok')
+    fs.set('C:/proj/app.apk', 'MZ')
+    const res = await readMultipleFiles(['C:/proj/a.ts', 'C:/proj/app.apk'])
+    expect(res).toContain('===== C:/proj/a.ts =====')
+    expect(res).toContain('二进制')
+    expect(res).toContain('1: ok')
   })
 })

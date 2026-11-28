@@ -10,16 +10,20 @@
 import { useEffect, useRef } from 'react'
 import { useI18n } from '@/i18n/useI18n'
 import { isComposingEvent } from '@/utils/composition'
-import { ArrowUpIcon, FolderIcon, InfoIcon } from './WelcomeIcons'
+import { ArrowUpIcon, ChevronDownIcon, FolderIcon, InfoIcon } from './WelcomeIcons'
 
 interface WelcomeComposerProps {
   value: string
   onChange: (value: string) => void
   onSubmit: () => void
-  /** Model label ("DeepSeek · deepseek-chat") or '' when nothing is configured. */
+  /** Model label ("72中转 · deepseek-flash") or '' when nothing is configured. */
   modelLabel: string
   modelConfigured: boolean
-  onConfigureModel: () => void
+  /** Opens the in-place model picker — never Settings (the picker links there). */
+  onToggleModelPicker: () => void
+  modelPickerOpen: boolean
+  /** The chip the model picker hangs off. */
+  modelChipRef?: React.RefObject<HTMLButtonElement>
   /** Project the first message will be created in ('' = nothing selected). */
   projectName?: string
   onOpenProjectSwitcher?: () => void
@@ -34,7 +38,9 @@ export default function WelcomeComposer({
   onSubmit,
   modelLabel,
   modelConfigured,
-  onConfigureModel,
+  onToggleModelPicker,
+  modelPickerOpen,
+  modelChipRef,
   projectName = '',
   onOpenProjectSwitcher,
   autoFocus = false,
@@ -102,9 +108,12 @@ export default function WelcomeComposer({
       <div className="flex items-end gap-2 px-3 pb-2.5 pt-1">
         <div className="flex flex-1 min-w-0 flex-wrap items-center gap-2">
           <button
+            ref={modelChipRef}
             type="button"
-            onClick={onConfigureModel}
-            title={modelConfigured ? t('welcome.env.settings') : t('welcome.notice.configure')}
+            onClick={onToggleModelPicker}
+            aria-haspopup="dialog"
+            aria-expanded={modelPickerOpen}
+            title={t('chat.selectModel')}
             className={`flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[11.5px] transition-colors ${
               modelConfigured
                 ? 'border-nova-border text-nova-text-secondary hover:border-nova-accent/50 hover:text-nova-text-primary'
@@ -118,9 +127,9 @@ export default function WelcomeComposer({
             <span className="max-w-[140px] truncate">
               {modelConfigured ? modelLabel : t('welcome.env.modelMissing')}
             </span>
-            <svg viewBox="0 0 16 16" className="w-3 h-3 opacity-60" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
-              <path d="M4 6.5L8 10.5l4-4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <ChevronDownIcon
+              className={`w-3 h-3 opacity-60 transition-transform ${modelPickerOpen ? 'rotate-180' : ''}`}
+            />
           </button>
 
           <button

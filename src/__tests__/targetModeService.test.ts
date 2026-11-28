@@ -1,6 +1,16 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { parseStatus, ensureInitialized, resetTargetModeState } from '@/services/targetMode/targetModeService'
 import { TARGET_MODE_STATUS_INIT } from '@/services/targetMode/spec'
+import { TARGET_MODE_INSTRUCTION } from '@/stores/targetModeInstruction'
+
+describe('target mode instruction', () => {
+  it('forbids employee time limits and points to the live company budget block', () => {
+    expect(TARGET_MODE_INSTRUCTION).toContain('不要给员工设置时间上限')
+    expect(TARGET_MODE_INSTRUCTION).toContain('最多 N 分钟')
+    expect(TARGET_MODE_INSTRUCTION).toContain('<company_budget>')
+    expect(TARGET_MODE_INSTRUCTION).toContain('员工单次派发上限同步为该上限')
+  })
+})
 
 describe('targetModeService.parseStatus', () => {
   it('parses the initial status file', () => {
@@ -69,16 +79,21 @@ describe('targetModeService.parseStatus', () => {
 describe('targetModeService.ensureInitialized (v2 multi-agent skeleton)', () => {
   const root = 'C:/workspace'
   const written: string[] = []
+  const contents: Record<string, string> = {}
   let existing: Record<string, string>
 
   const mockApi = {
     createDir: vi.fn(async () => {}),
-    writeFile: vi.fn(async (path: string) => { written.push(path) }),
+    writeFile: vi.fn(async (path: string, content: string) => {
+      written.push(path)
+      contents[path] = content
+    }),
     readFile: vi.fn(async (path: string) => ({ content: existing[path] || '', encoding: 'utf-8' })),
   }
 
   beforeEach(() => {
     written.length = 0
+    for (const key of Object.keys(contents)) delete contents[key]
     existing = {}
     vi.stubGlobal('window', { electronAPI: mockApi })
     vi.clearAllMocks()
@@ -95,6 +110,15 @@ describe('targetModeService.ensureInitialized (v2 multi-agent skeleton)', () => 
     for (const role of ['tm-requirement-analyst', 'tm-developer', 'tm-ui-developer', 'tm-tester']) {
       expect(written).toContain(`${root}/.ourcode/agents/${role}.md`)
     }
+    // every role may verify uncertain facts online — templates must grant the
+    // tools and say when to use them.
+    for (const role of ['tm-requirement-analyst', 'tm-developer', 'tm-ui-developer', 'tm-tester']) {
+      const content = contents[`${root}/.ourcode/agents/${role}.md`]
+      expect(content).toContain('web_search')
+      expect(content).toContain('read_url')
+    }
+    expect(contents[`${root}/.ourcode/agents/tm-tester.md`]).toContain('tools: [')
+    expect(contents[`${root}/.ourcode/agents/tm-tester.md`]).toContain('web_search, read_url')
     // dirs created
     expect(mockApi.createDir).toHaveBeenCalledWith(`${root}/.ourcode/targemode/agents`)
     expect(mockApi.createDir).toHaveBeenCalledWith(`${root}/.ourcode/targemode/inbox`)

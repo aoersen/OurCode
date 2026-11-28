@@ -130,12 +130,15 @@ export function SettingsSwitch({
   checked,
   onChange,
   label,
+  title,
   disabled = false,
 }: {
   checked: boolean
   onChange: (next: boolean) => void
   /** Accessible name (the visible label is not associated, so name it here). */
   label: string
+  /** Optional native tooltip for the switch (why it is disabled, what it does). */
+  title?: string
   disabled?: boolean
 }) {
   return (
@@ -144,6 +147,7 @@ export function SettingsSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      title={title}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative h-5 w-9 shrink-0 rounded-full border border-transparent transition-colors ${

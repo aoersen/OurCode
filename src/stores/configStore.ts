@@ -41,6 +41,37 @@ const LAST_GROUP_KEY = 'lastActiveConfigGroupId'
 const LAST_MODEL_KEY = 'lastModelByGroup'
 const MODELS_CACHE_KEY = 'modelsCache_v2'
 
+/** Monotonic request tickets for fetchModels: the loading flag follows the
+ *  newest request of the active group (see fetchModels). */
+let fetchTicketSeq = 0
+const latestFetchTicket = new Map<string, number>()
+
+/** 配置总开关。缺省（旧数据 / 新建草稿）视为启用。 */
+export function isConfigGroupEnabled(group: Pick<ApiConfigGroup, 'enabled'> | null | undefined): boolean {
+  return !!group && group.enabled !== false
+}
+
+/** 第一个启用中的配置组 id；`excludeId` 用于「排除刚停用的那个」。 */
+function firstEnabledGroupId(groups: ApiConfigGroup[], excludeId?: string): string | null {
+  return groups.find((g) => g.id !== excludeId && isConfigGroupEnabled(g))?.id ?? null
+}
+
+/**
+ * 「使用中的配置必须处于启用状态」这条不变量的兜底：配置被停用后，如果它
+ * 正是当前活动组，自动把活动组换到另一个启用的配置（没有则留空）。
+ */
+function handoffActiveIfDisabled(id: string): void {
+  const state = useConfigStore.getState()
+  if (state.activeConfigGroupId !== id) return
+  const group = state.configGroups.find((g) => g.id === id)
+  if (!group || isConfigGroupEnabled(group)) return
+  const nextId = firstEnabledGroupId(state.configGroups, id)
+  if (nextId) localStorage.setItem(LAST_GROUP_KEY, nextId)
+  else localStorage.removeItem(LAST_GROUP_KEY)
+  useConfigStore.setState({ activeConfigGroupId: nextId, models: [] })
+  if (nextId) void useConfigStore.getState().fetchModels(nextId)
+}
+
 /** Last model selected for a config group (restored when creating a new session). */
 export function getLastModelForGroup(groupId: string): string {
   try {
@@ -56,6 +87,18 @@ export function setLastModelForGroup(groupId: string, modelId: string): void {
   try {
     const map = JSON.parse(localStorage.getItem(LAST_MODEL_KEY) || '{}')
     map[groupId] = modelId
+    localStorage.setItem(LAST_MODEL_KEY, JSON.stringify(map))
+  } catch { /* ignore */ }
+}
+
+/** Drop the remembered pick for a group — used when the config's default model
+ *  is edited explicitly, so the old pick stops shadowing the new default. */
+export function clearLastModelForGroup(groupId: string): void {
+  if (!groupId) return
+  try {
+    const map = JSON.parse(localStorage.getItem(LAST_MODEL_KEY) || '{}')
+    if (!map || typeof map !== 'object' || !(groupId in map)) return
+    delete map[groupId]
     localStorage.setItem(LAST_MODEL_KEY, JSON.stringify(map))
   } catch { /* ignore */ }
 }
@@ -134,6 +177,8 @@ export interface ConfigState {
   loadConfigGroups: () => Promise<void>
   createConfigGroup: (group: Partial<ApiConfigGroup>) => Promise<ApiConfigGroup>
   updateConfigGroup: (id: string, updates: Partial<ApiConfigGroup>) => Promise<void>
+  /** 立即保存配置总开关。停用当前活动组时自动切到下一个启用组。 */
+  setConfigGroupEnabled: (id: string, enabled: boolean) => Promise<void>
   deleteConfigGroup: (id: string) => Promise<void>
   setActiveConfigGroup: (id: string) => void
   getActiveConfigGroup: () => ApiConfigGroup | undefined
@@ -145,7 +190,12 @@ export interface ConfigState {
    */
   getConfigGroupFor: (id?: string | null) => ApiConfigGroup | undefined
 
-  fetchModels: (configGroupId?: string) => Promise<void>
+  /**
+   * Load a group's model list (1-hour cache). `force` skips the cache — the
+   * user's explicit 刷新 must actually hit the provider, not replay a stale
+   * cached list.
+   */
+  fetchModels: (configGroupId?: string, opts?: { force?: boolean }) => Promise<void>
   /** Fetch models for an arbitrary (possibly unsaved) config — used by the settings editor. */
   fetchModelsForGroup: (group: ApiConfigGroup) => Promise<ModelInfo[]>
   setModelParams: (params: Partial<ModelParams>) => void
@@ -215,12 +265,26 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         }))
       )
       set({ configGroups: resolvedGroups })
-      // Restore the previously active config group across restarts (only on the
-      // first load — a group already selected by the user in this session wins).
-      if (resolvedGroups.length > 0 && !get().activeConfigGroupId) {
+      // Restore / repair the active config group.
+      //  - First load: restore the last used group, but never a disabled one.
+      //  - Later reloads: a group selected in this session wins, unless it was
+      //    removed or switched off elsewhere (import / another window) — then
+      //    fall back so the app never keeps an unusable provider selected.
+      const currentActive = get().activeConfigGroupId
+      if (currentActive) {
+        const activeGroup = resolvedGroups.find((g) => g.id === currentActive)
+        if (!activeGroup || !isConfigGroupEnabled(activeGroup)) {
+          const fallback = resolvedGroups.find((g) => isConfigGroupEnabled(g))
+          if (fallback) localStorage.setItem(LAST_GROUP_KEY, fallback.id)
+          else localStorage.removeItem(LAST_GROUP_KEY)
+          set({ activeConfigGroupId: fallback ? fallback.id : null, models: [] })
+          if (fallback) void get().fetchModels(fallback.id)
+        }
+      } else if (resolvedGroups.length > 0) {
         const lastGroupId = localStorage.getItem(LAST_GROUP_KEY)
-        const restored = resolvedGroups.find((g) => g.id === lastGroupId)
-        set({ activeConfigGroupId: restored ? restored.id : resolvedGroups[0].id })
+        const restored = resolvedGroups.find((g) => g.id === lastGroupId && isConfigGroupEnabled(g))
+        const fallback = restored ?? resolvedGroups.find((g) => isConfigGroupEnabled(g))
+        set({ activeConfigGroupId: fallback ? fallback.id : null })
       }
     } catch (error) {
       console.error('加载配置组失败:', error instanceof Error ? error.message : 'Unknown error')
@@ -240,6 +304,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       customHeaders: groupData.customHeaders || {},
       color: groupData.color,
       skipTlsVerify: groupData.skipTlsVerify ?? false,
+      enabled: groupData.enabled !== false,
       // Append after existing groups so the persisted order stays intuitive
       sortOrder: groupData.sortOrder ?? get().configGroups.length,
       createdAt: Date.now(),
@@ -247,10 +312,11 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     }
 
     const saved = await window.electronAPI.saveConfigGroup(group)
-    localStorage.setItem(LAST_GROUP_KEY, saved.id)
+    if (isConfigGroupEnabled(saved)) localStorage.setItem(LAST_GROUP_KEY, saved.id)
     set((s) => ({
       configGroups: [saved, ...s.configGroups],
-      activeConfigGroupId: saved.id,
+      // An imported disabled group must not hijack the active selection.
+      activeConfigGroupId: isConfigGroupEnabled(saved) ? saved.id : s.activeConfigGroupId,
     }))
     return saved
   },
@@ -258,6 +324,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   updateConfigGroup: async (id, updates) => {
     const group = get().configGroups.find((g) => g.id === id)
     if (!group) return
+    const defaultModelChanged = updates.defaultModel !== undefined && updates.defaultModel !== group.defaultModel
 
     const updated = {
       ...group,
@@ -268,22 +335,60 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     set((s) => ({
       configGroups: s.configGroups.map((g) => (g.id === id ? updated : g)),
     }))
+    // A default model edited in Settings is an explicit choice for this
+    // provider: the model remembered from an earlier picker interaction must
+    // not keep shadowing it in new sessions or the composer chip.
+    if (defaultModelChanged) clearLastModelForGroup(id)
+    // Saving a group with the switch off while it is the active one must not
+    // leave an unusable provider selected.
+    if (updated.enabled === false) handoffActiveIfDisabled(id)
+  },
+
+  setConfigGroupEnabled: async (id, enabled) => {
+    const group = get().configGroups.find((g) => g.id === id)
+    if (!group || isConfigGroupEnabled(group) === enabled) return
+    const updated = { ...group, enabled }
+    await window.electronAPI.saveConfigGroup(updated)
+    set((s) => ({
+      configGroups: s.configGroups.map((g) => (g.id === id ? updated : g)),
+    }))
+    if (!enabled) {
+      handoffActiveIfDisabled(id)
+      return
+    }
+    // Enabling the only usable provider while nothing is selected should make
+    // the app usable again without another manual pick.
+    if (!get().activeConfigGroupId) {
+      localStorage.setItem(LAST_GROUP_KEY, id)
+      set({ activeConfigGroupId: id, models: [] })
+      get().fetchModels(id)
+    }
   },
 
   deleteConfigGroup: async (id) => {
     await window.electronAPI.deleteConfigGroup(id)
+    const wasActive = get().activeConfigGroupId === id
     set((s) => {
       const newGroups = s.configGroups.filter((g) => g.id !== id)
       return {
         configGroups: newGroups,
         activeConfigGroupId: s.activeConfigGroupId === id
-          ? newGroups[0]?.id || null
+          ? firstEnabledGroupId(newGroups)
           : s.activeConfigGroupId,
       }
     })
+    if (wasActive) {
+      // This list belonged to the deleted provider — leaving it under the next
+      // group's header would offer model ids that endpoint does not have.
+      set({ models: [], modelsError: null, isLoadingModels: false })
+      if (get().activeConfigGroupId) get().fetchModels()
+    }
   },
 
   setActiveConfigGroup: (id) => {
+    const group = get().configGroups.find((g) => g.id === id)
+    // Disabled groups are not selectable; callers only ever offer enabled ones.
+    if (!group || !isConfigGroupEnabled(group)) return
     localStorage.setItem(LAST_GROUP_KEY, id)
     set({ activeConfigGroupId: id, models: [] })
     get().fetchModels(id)
@@ -303,21 +408,38 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     return get().getActiveConfigGroup()
   },
 
-  fetchModels: async (configGroupId) => {
+  fetchModels: async (configGroupId, opts) => {
     const groupId = configGroupId || get().activeConfigGroupId
     const group = get().configGroups.find((g) => g.id === groupId)
     if (!group) return
 
-    // Check cache (1 hour TTL)
+    // The `models` list is defined as "the active group's list". A response for
+    // a group the user has since switched away from must not overwrite it —
+    // that showed provider A's models under provider B's header, and picking
+    // one of them sent a model id the current endpoint does not have.
+    const stillActive = () => get().activeConfigGroupId === groupId
+
+    // Per-group request tickets. `isLoadingModels` belongs to the LATEST request
+    // of the active group: a superseded request must not clear a newer one's
+    // spinner, and — the bug this replaces — a request that is superseded while
+    // the newer one answers from cache (never touching the flag) left the
+    // picker on 「正在获取模型…」 forever.
+    const ticket = ++fetchTicketSeq
+    latestFetchTicket.set(groupId!, ticket)
+    const isLatest = () => latestFetchTicket.get(groupId!) === ticket
+
+    // Check cache (1 hour TTL) unless the caller explicitly asked to refetch
     const cache = get().modelsCache[groupId!]
     const CACHE_TTL = 60 * 60 * 1000 // 1 hour
-    if (cache && (Date.now() - cache.timestamp) < CACHE_TTL) {
+    if (!opts?.force && cache && (Date.now() - cache.timestamp) < CACHE_TTL) {
       const merged = mergeWithCustom(cache.models, group.provider)
-      set({ models: merged, modelsError: null })
+      // This answer is final for the group, so it also settles the spinner left
+      // by an older in-flight request for the previously selected provider.
+      if (stillActive() && isLatest()) set({ models: merged, modelsError: null, isLoadingModels: false })
       return
     }
 
-    set({ isLoadingModels: true, modelsError: null })
+    if (stillActive()) set({ isLoadingModels: true, modelsError: null })
 
     try {
       const modelIds = await llmFetchModels(group)
@@ -326,6 +448,13 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       // Update cache
       const updatedCache = { ...get().modelsCache, [groupId!]: { models: modelIds, timestamp: Date.now() } }
       saveModelsCache(updatedCache)
+      if (!stillActive() || !isLatest()) {
+        // Superseded by a provider switch or a newer request: keep the cache,
+        // leave the loading flag to the request that actually belongs to the
+        // new state.
+        set({ modelsCache: updatedCache })
+        return
+      }
       set({
         models: merged,
         isLoadingModels: false,
@@ -334,7 +463,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       })
     } catch (error: any) {
       console.error('获取模型列表失败:', error)
-      set({ isLoadingModels: false, modelsError: error.message || '获取模型列表失败' })
+      if (stillActive() && isLatest()) set({ isLoadingModels: false, modelsError: error.message || '获取模型列表失败' })
     }
   },
 

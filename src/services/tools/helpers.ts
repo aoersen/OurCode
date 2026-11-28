@@ -3,7 +3,8 @@
  * These use window.electronAPI to communicate with the main process
  */
 import { loadIgnorePatterns, isIgnoredPath } from './context'
-import { readFileWithTrust } from '@/utils/fileTrust'
+import { readFileWithTrust, isUntrustedError } from '@/utils/fileTrust'
+import { BINARY_FILE_RE, looksBinaryText } from './binary'
 import { getActiveToolContext } from './ToolExecutor'
 import { v4 as uuidv4 } from 'uuid'
 import { useUIStore } from '@/stores/uiStore'
@@ -57,6 +58,58 @@ async function ensureIgnoreLoaded(): Promise<void> {
 const READ_FILE_MAX_LINES = 2000
 const READ_FILE_MAX_BYTES = 50 * 1024
 
+/** Reading is still a whole-file operation underneath (decode + IPC), so a
+ *  large file blocks the main process even though the model only sees 50 KB.
+ *  Above this size the tool points the model at search/command-line tools
+ *  instead — a 291 MB APK read this way used to freeze the whole window. */
+const MAX_TOOL_READ_BYTES = 8 * 1024 * 1024
+
+/** Reject reads that would block the main process or can only produce garbage
+ *  (binary). Returns an error string for the model, or null when the read is
+ *  acceptable. */
+async function rejectUnreadableTextFile(path: string): Promise<string | null> {
+  if (BINARY_FILE_RE.test(path)) {
+    return (
+      `Error: 无法按文本读取二进制文件：${path}\n` +
+      '请用对应的工具处理：归档先用 unzip/apktool/7z 解包，内容用 grep/search_in_files 检索，字节用 Format-Hex/xxd 查看。'
+    )
+  }
+  const api = window.electronAPI as unknown as {
+    stat?: (p: string) => Promise<{ size: number; isFile: boolean } | null>
+    requestFileTrust?: (p: string, mode?: string) => Promise<boolean>
+  }
+  if (typeof api.stat !== 'function') return null
+
+  const check = async (): Promise<string | null> => {
+    const st = await api.stat!(path)
+    if (!st) return null
+    if (!st.isFile) return `Error: 不是文件：${path}`
+    if (st.size > MAX_TOOL_READ_BYTES) {
+      const mb = (st.size / 1024 / 1024).toFixed(1)
+      return (
+        `Error: 文件过大（${mb} MB），read_file 不会整文件读取超过 ${MAX_TOOL_READ_BYTES / 1024 / 1024} MB 的文件。\n` +
+        '请用 grep 或 search_in_files 定位关键内容，或用 run_command 分段查看。'
+      )
+    }
+    return null
+  }
+
+  try {
+    return await check()
+  } catch (error) {
+    // Outside the workspace the read will raise the one-time trust prompt;
+    // request it now so the size check also applies to the approved file.
+    if (!isUntrustedError(error)) return null
+    const granted = await api.requestFileTrust?.(path, sessionEditMode()).catch(() => false)
+    if (!granted) return null
+    try {
+      return await check()
+    } catch {
+      return null
+    }
+  }
+}
+
 /** The current run's project edit mode (defaults to 手动确认). Resolved from
  *  the executor's in-flight context (set per tool call), so each parallel
  *  agent loop reads its own session's mode; outside a run the per-file dialog
@@ -71,7 +124,15 @@ function sessionEditMode(): string {
 
 /** Read a file with line numbers */
 export async function readFile(path: string, startLine?: number, endLine?: number): Promise<string> {
+  const rejected = await rejectUnreadableTextFile(path)
+  if (rejected) return rejected
   const content = await readFileWithTrust(path, sessionEditMode())
+  if (looksBinaryText(content)) {
+    return (
+      `Error: 无法按文本读取（疑似二进制文件）：${path}\n` +
+      '请用对应的工具处理：归档先用 unzip/apktool/7z 解包，内容用 grep/search_in_files 检索，字节用 Format-Hex/xxd 查看。'
+    )
+  }
   const lines = content.split('\n')
   // Apply the tool's advertised cap when the caller didn't pick an explicit
   // window: start at 1, cap the end at 2000 lines and ~50KB of text.
@@ -105,12 +166,21 @@ export async function readMultipleFiles(paths: string[]): Promise<string> {
     const header = `===== ${p} =====`
     let body = ''
     try {
-      const content = await readFileWithTrust(p, sessionEditMode())
-      const lines = content.split('\n')
-      const end = Math.min(lines.length, READ_FILE_MAX_LINES)
-      body = lines.slice(0, end).map((line, i) => `${i + 1}: ${line}`).join('\n')
-      if (body.length > READ_FILE_MAX_BYTES) {
-        body = body.slice(0, READ_FILE_MAX_BYTES) + '\n...(truncated)'
+      const rejected = await rejectUnreadableTextFile(p)
+      if (rejected) {
+        body = rejected
+      } else {
+        const content = await readFileWithTrust(p, sessionEditMode())
+        if (looksBinaryText(content)) {
+          body = '(疑似二进制文件，未按文本展示)'
+        } else {
+          const lines = content.split('\n')
+          const end = Math.min(lines.length, READ_FILE_MAX_LINES)
+          body = lines.slice(0, end).map((line, i) => `${i + 1}: ${line}`).join('\n')
+          if (body.length > READ_FILE_MAX_BYTES) {
+            body = body.slice(0, READ_FILE_MAX_BYTES) + '\n...(truncated)'
+          }
+        }
       }
     } catch (error: any) {
       body = `(读取失败: ${error?.message || String(error)})`

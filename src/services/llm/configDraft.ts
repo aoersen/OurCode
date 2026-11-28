@@ -22,6 +22,7 @@ export function toFullConfigGroup(group: Partial<ApiConfigGroup>, now: number = 
     // Renderer → main TLS bypass flag. Must survive the draft round-trip:
     // without it the main process never registers the host in tlsDraftHosts.
     skipTlsVerify: group.skipTlsVerify === true,
+    enabled: group.enabled !== false,
     color: group.color,
     sortOrder: group.sortOrder,
     createdAt: group.createdAt ?? now,

@@ -1,8 +1,13 @@
-import { useEffect, useRef, useState, useCallback, useMemo, Fragment } from 'react'
+import { useEffect, useRef, useState, useCallback, useMemo, Fragment, useSyncExternalStore } from 'react'
 import { useChatStore } from '@/stores/chatStore'
 import { useEditorStore } from '@/stores/editorStore'
 import ChatMessage from './ChatMessage'
 import ThinkingSection from './ThinkingSection'
+import {
+  collapseAllExpandedBlocks,
+  getExpandedBlockCount,
+  subscribeExpandedBlockCount,
+} from './processFoldController'
 import { StreamingMarkdown } from '../Common/MarkdownRenderer'
 import projectLogo from '@/assets/ourcode-logo.png'
 import { useI18n } from '@/i18n/useI18n'
@@ -64,6 +69,13 @@ export default function ChatMessages() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [isSelectMode, setIsSelectMode] = useState(false)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
+  // 已展开的思考 / 执行过程块数量（processFoldController）—— 大于 0 时悬浮栏
+  // 提供一键「收起」；数量由各折叠块在展开期间登记得出，块卸载自动回落。
+  const expandedBlockCount = useSyncExternalStore(
+    subscribeExpandedBlockCount,
+    getExpandedBlockCount,
+    getExpandedBlockCount,
+  )
   const t = useI18n()
 
   // History is read-only by default; editing (drag reorder / inline edit /
@@ -194,6 +206,21 @@ export default function ChatMessages() {
     isNearBottomRef.current = true
     setShowScrollToBottom(false)
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  }, [])
+
+  // 悬浮「收起」：一次收起所有展开的思考 / 执行过程块。运行中的过程块可能有
+  // 几十屏高，块底部自带的收起按钮远在视口之外；向上翻看时只能滚回去才能收。
+  // 收起后内容高度骤减，滚动位置由浏览器夹紧/锚定，下一帧按真实 DOM 重新判断
+  // 是否已经回到最近处，让「回到最新」与自动跟随状态跟实际位置一致。
+  const collapseExpandedBlocks = useCallback(() => {
+    collapseAllExpandedBlocks()
+    requestAnimationFrame(() => {
+      const el = scrollRef.current
+      if (!el) return
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 100
+      isNearBottomRef.current = nearBottom
+      setShowScrollToBottom(!nearBottom)
+    })
   }, [])
 
   const handleDragStart = useCallback((index: number, e: React.DragEvent) => {
@@ -567,19 +594,33 @@ export default function ChatMessages() {
 
       <div ref={messagesEndRef} />
 
-      {/* Floating "back to latest" pill — appears at the left of the message
-          bubbles only while the user is scrolled up reading earlier messages.
-          Sticky inside the scroll container so it hovers at the bottom of the
-          visible viewport instead of scrolling away with the content. */}
-      {showScrollToBottom && (
-        <button
-          onClick={scrollToBottom}
-          title={t('chat.scrollToBottom')}
-          className="sticky bottom-3 self-start shrink-0 flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 rounded-full bg-nova-card border border-nova-border shadow-lg text-nova-text-secondary hover:text-nova-text-primary hover:bg-nova-hover transition-colors animate-fade-in z-10"
-        >
-          <MSIcon name="arrow_downward" className="text-[14px] leading-none" />
-          <span className="text-[11px]">{t('chat.scrollToBottom')}</span>
-        </button>
+      {/* Floating action pills — stick to the bottom of the visible viewport
+          while the user is scrolled up reading earlier messages. 「回到最新」
+          jumps back to the newest output；「收起」把已展开的思考 / 执行过程块
+          一次收掉（运行中的块可能几十屏高，块底部的收起按钮远在视口之外）。 */}
+      {(showScrollToBottom || expandedBlockCount > 0) && (
+        <div className="sticky bottom-3 self-start z-10 flex items-center gap-2">
+          {showScrollToBottom && (
+            <button
+              onClick={scrollToBottom}
+              title={t('chat.scrollToBottom')}
+              className="shrink-0 flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 rounded-full bg-nova-card border border-nova-border shadow-lg text-nova-text-secondary hover:text-nova-text-primary hover:bg-nova-hover transition-colors animate-fade-in"
+            >
+              <MSIcon name="arrow_downward" className="text-[14px] leading-none" />
+              <span className="text-[11px]">{t('chat.scrollToBottom')}</span>
+            </button>
+          )}
+          {expandedBlockCount > 0 && (
+            <button
+              onClick={collapseExpandedBlocks}
+              title={t('chat.collapseAllHint')}
+              className="shrink-0 flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 rounded-full bg-nova-card border border-nova-border shadow-lg text-nova-text-secondary hover:text-nova-text-primary hover:bg-nova-hover transition-colors animate-fade-in"
+            >
+              <MSIcon name="expand_less" className="text-[14px] leading-none" />
+              <span className="text-[11px]">{t('chat.collapseProcess')}</span>
+            </button>
+          )}
+        </div>
       )}
 
       {/* Undo toast */}

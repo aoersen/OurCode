@@ -290,6 +290,11 @@ export default function TitleBar() {
       label: t('menu.extensions'),
       items: [
         { label: t('menu.extensions.mcp'), shortcut: 'Ctrl+Shift+X', action: openMcpCenter },
+        { separator: true, label: '' },
+        // 技能 / 插件各自落在设置里对应的管理页（长页面用 sectionId 直接
+        // 定位到分区，避免打开后还要自己往下找）。
+        { label: t('menu.extensions.skills'), action: () => openSettings({ tab: 'skills' }) },
+        { label: t('menu.extensions.plugins'), action: () => openSettings({ tab: 'features', sectionId: 'settings-feature-plugins' }) },
       ],
     },
     {

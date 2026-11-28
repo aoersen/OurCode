@@ -14,9 +14,12 @@ import { dismissOnboarding, launchApp } from './helpers'
 
 const FILE_MENU = '文件'
 const TERMINAL_MENU = '终端'
+const EXTENSIONS_MENU = '扩展'
 const HELP_MENU = '帮助'
 const NEW_FILE = '新建文件'
 const NEW_TERMINAL = '新建终端'
+const SKILLS_ITEM = '技能'
+const PLUGINS_ITEM = '插件'
 
 async function openMenu(win: Page, label: string): Promise<void> {
   await win.locator('[role="menubar"] button', { hasText: label }).first().click()
@@ -140,6 +143,54 @@ test.describe('title bar dropdown layering', () => {
       expect(box.maxHeight).not.toBe('none')
       // Either the last row fits, or the panel scrolls to reach it.
       expect(box.lastRowBottom <= box.viewport.height || box.scrollable).toBe(true)
+    } finally {
+      await app.close().catch(() => {})
+    }
+  })
+
+  // 「扩展」菜单 = 扩展能力入口集合：MCP 之外还要能直达技能管理与插件管理。
+  test('extensions menu opens the skill manager and the plugin section', async () => {
+    test.setTimeout(120000)
+    const { app } = await launchApp()
+    try {
+      const win = await app.firstWindow()
+      await win.waitForTimeout(3000)
+      await dismissOnboarding(win)
+
+      const dialog = win.locator('[role="dialog"][aria-labelledby="settings-dialog-title"]')
+      const activeTab = dialog.locator('[role="tab"][aria-selected="true"]')
+
+      // ① 扩展 → 技能：设置直接落在「技能」页
+      await openMenu(win, EXTENSIONS_MENU)
+      const entries = win.locator('[data-titlebar-menu] button[role="menuitem"]')
+      await expect(entries.filter({ hasText: SKILLS_ITEM })).toHaveCount(1)
+      await expect(entries.filter({ hasText: PLUGINS_ITEM })).toHaveCount(1)
+      await entries.filter({ hasText: SKILLS_ITEM }).click()
+      await expect(dialog).toBeVisible({ timeout: 8000 })
+      await expect(activeTab).toContainText(SKILLS_ITEM)
+      await win.keyboard.press('Escape')
+      await expect(dialog).toHaveCount(0)
+
+      // ② 扩展 → 插件：落到「功能」页，并滚到插件分区（页面很长，不能只停在顶部）
+      await openMenu(win, EXTENSIONS_MENU)
+      await win.locator('[data-titlebar-menu] button[role="menuitem"]', { hasText: PLUGINS_ITEM }).click()
+      await expect(dialog).toBeVisible({ timeout: 8000 })
+      await expect(activeTab).toContainText('功能')
+      const pluginSection = win.locator('#settings-feature-plugins')
+      await expect(pluginSection).toBeVisible()
+
+      // 深链定位：插件分区不在 tab 顶部，滚过去之后滚动容器一定离开了 top:0。
+      await expect
+        .poll(
+          () =>
+            win.evaluate(() => {
+              const el = document.getElementById('settings-feature-plugins')
+              const pane = el?.closest('[role="tabpanel"]') as HTMLElement | null
+              return pane ? pane.scrollTop : 0
+            }),
+          { timeout: 6000 },
+        )
+        .toBeGreaterThan(0)
     } finally {
       await app.close().catch(() => {})
     }

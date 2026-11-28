@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n } from '@/i18n/useI18n'
 import MSIcon from '@/components/Common/icons/MSIcon'
+import { registerExpandedBlock } from './processFoldController'
 
 interface ThinkingSectionProps {
   /** 该轮次的思考文本（流式或已提交） */
@@ -40,16 +41,25 @@ export default function ThinkingSection({ thinking, defaultExpanded = false, str
     }
   }, [defaultExpanded])
 
+  const collapse = useCallback(() => {
+    userToggledRef.current = true
+    setIsExpanded(false)
+  }, [])
+
+  // 展开期间登记到悬浮「收起」控制器 —— 长思考文本不用滚到块底部才能收起。
+  // 依赖里用布尔 hasThinking 而不是 thinking 本身：流式时正文每帧都在变，
+  // 把字符串放进依赖会让登记在每个 chunk 上重跑（并触发悬浮栏重渲染）。
+  const hasThinking = !!thinking
+  useEffect(() => {
+    if (!isExpanded || !hasThinking) return
+    return registerExpandedBlock(collapse)
+  }, [isExpanded, hasThinking, collapse])
+
   if (!thinking) return null
 
   const toggle = () => {
     userToggledRef.current = true
     setIsExpanded((v) => !v)
-  }
-
-  const collapse = () => {
-    userToggledRef.current = true
-    setIsExpanded(false)
   }
 
   return (

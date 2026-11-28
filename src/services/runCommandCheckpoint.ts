@@ -34,6 +34,22 @@ import type { Checkpoint } from '@/types'
 /** Files larger than this are never snapshotted (content reads via IPC). */
 export const MAX_SNAPSHOT_FILE_BYTES = 5 * 1024 * 1024
 
+/** Whole-checkpoint ceiling for stored pre-images. Capturing a decompiled tree
+ *  (`apktool d` on an APK easily creates thousands of files) used to read every
+ *  changed/new file and write one enormous row; this caps the work and the row. */
+export const MAX_SNAPSHOT_TOTAL_BYTES = 24 * 1024 * 1024
+
+/** Entry-count ceiling. A `git checkout` across a generated tree can touch tens
+ *  of thousands of paths; the snapshot is best-effort and must not turn one
+ *  command into minutes of stat/read IPC. */
+export const MAX_SNAPSHOT_ENTRIES = 5000
+
+/** UTF-8 byte length without Node's Buffer — the renderer is sandboxed
+ *  (nodeIntegration off), so `Buffer` is not a global there. */
+function utf8ByteLength(s: string): number {
+  return new TextEncoder().encode(s).byteLength
+}
+
 /** One dirty file's pre-command state (path relative to the repo root). */
 export interface RunFileState {
   existed: boolean
@@ -154,6 +170,7 @@ export async function captureRunPreState(workDir: string, workspaceRoot?: string
     const statusRes = await window.electronAPI.gitExec(workDir, ['status', '--porcelain', '-z'])
     if (!statusRes?.success) return null
     const dirty = new Map<string, RunFileState>()
+    let capturedBytes = 0
     for (const e of parsePorcelainZ(statusRes.output)) {
       const tracked = !e.code.startsWith('??')
       // A RENAME's old path is worktree-deleted by definition — record it so
@@ -167,6 +184,12 @@ export async function captureRunPreState(workDir: string, workspaceRoot?: string
       }
       const abs = joinRepoPath(root, e.path, sep)
       if (!isWithin(abs, wsRoot, sep)) continue
+      // Over the entry budget: keep the path in D0 as "skip" so the post phase
+      // does not mistake it for a file that was clean before the command.
+      if (dirty.size >= MAX_SNAPSHOT_ENTRIES) {
+        dirty.set(e.path, { existed: true, content: '', tracked, oversized: true })
+        continue
+      }
       let st: { size: number; isFile: boolean } | null
       try {
         st = await window.electronAPI.stat(abs)
@@ -178,13 +201,19 @@ export async function captureRunPreState(workDir: string, workspaceRoot?: string
       if (!st) {
         // Missing on disk (deleted in worktree) — still a member of D0.
         dirty.set(e.path, { existed: false, content: '', tracked })
-      } else if (st.size > MAX_SNAPSHOT_FILE_BYTES || !st.isFile) {
-        // Oversized files / untracked directories: skip in the post phase
-        // (a snapshot with empty content would let a revert clobber them).
+      } else if (
+        st.size > MAX_SNAPSHOT_FILE_BYTES ||
+        capturedBytes + st.size > MAX_SNAPSHOT_TOTAL_BYTES ||
+        !st.isFile
+      ) {
+        // Oversized files / untracked directories / over-budget batches: skip
+        // in the post phase (a snapshot with empty content would let a revert
+        // clobber them).
         dirty.set(e.path, { existed: true, content: '', tracked, oversized: true })
       } else {
         try {
           const { content } = await window.electronAPI.readFile(abs)
+          capturedBytes += utf8ByteLength(content)
           dirty.set(e.path, { existed: true, content, tracked })
         } catch {
           // Exists but unreadable — skip; never let a revert delete it.
@@ -237,10 +266,22 @@ export async function buildRunCommandCheckpoint(
   }
 
   const files: Array<{ path: string; content: string; existed: boolean }> = []
+  let remaining = MAX_SNAPSHOT_TOTAL_BYTES
   for (const { rel, source } of classifyCandidates(pre.dirty, postDirty)) {
     if (source === 'skip') continue
+    if (remaining <= 0 || files.length >= MAX_SNAPSHOT_ENTRIES) break
     const abs = joinRepoPath(pre.root, rel, pre.sep)
     if (!isWithin(abs, pre.workspaceRoot, pre.sep)) continue
+
+    // A file the command created: `git status` already proves it exists, and
+    // the checkpoint only records that it was ABSENT before. Reading its full
+    // content to "compare" was the expensive part: after an `apktool`/unzip run
+    // this loop read thousands of new files through IPC, freezing the window.
+    // Untracked directories end with '/' and are not revertable as files.
+    if (source === 'new') {
+      if (!rel.endsWith('/')) files.push({ path: abs, content: '', existed: false })
+      continue
+    }
 
     // Pre-command content.
     let preContent = ''
@@ -256,14 +297,14 @@ export async function buildRunCommandCheckpoint(
         // repo-root-relative, so `rel` is exactly the HEAD blob path.
         const res = await window.electronAPI.gitExecRaw(pre.workDir, ['show', `HEAD:${rel}`])
         if (!res?.success) continue
-        if (Buffer.byteLength(res.output, 'utf8') > MAX_SNAPSHOT_FILE_BYTES) continue
+        const bytes = utf8ByteLength(res.output)
+        if (bytes > MAX_SNAPSHOT_FILE_BYTES || bytes > remaining) continue
         preContent = res.output
         preExisted = true
       } catch {
         continue
       }
     }
-    // source === 'new': the command created the file — pre state is "absent".
 
     // Current on-disk content. Skip oversized / directories / unreadable —
     // a false "absent" here would make the revert DELETE the file.
@@ -283,6 +324,9 @@ export async function buildRunCommandCheckpoint(
     }
 
     if (curExisted === preExisted && curContent === preContent) continue
+    const preBytes = utf8ByteLength(preContent)
+    if (preBytes > remaining) continue
+    remaining -= preBytes
     files.push({ path: abs, content: preContent, existed: preExisted })
   }
 

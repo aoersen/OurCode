@@ -19,15 +19,33 @@ import { isIP } from 'net'
 import * as chardet from 'chardet'
 import * as iconv from 'iconv-lite'
 
-export interface SafeFetchOptions {
+/** Address checks shared by validateHttpUrl / assertPublicHttpUrl. */
+export interface UrlSafetyOptions {
+  /** Only for user-configured API endpoints (e.g. a local SearXNG). */
+  allowPrivate?: boolean
+  /**
+   * Interception master switch. `false` turns the private/local-address block
+   * off entirely for this call (the persisted default lives in preferences);
+   * omitted/true keeps the fail-closed behavior.
+   */
+  blockPrivate?: boolean
+  /**
+   * Explicit allowlist of hosts that bypass the private-address block. Entries
+   * are domains (`example.com` exact, `*.example.com` incl. subdomains,
+   * `.example.com` subdomains only), IP literals, or CIDR ranges
+   * (`198.18.0.0/15`). Matched before DNS resolution, and resolved addresses
+   * are matched too, so a domain pointing at an allowlisted IP also passes.
+   */
+  allowedHosts?: string[]
+}
+
+export interface SafeFetchOptions extends UrlSafetyOptions {
   method?: string
   headers?: Record<string, string>
   body?: string
   timeoutMs?: number
   maxBytes?: number
   maxRedirects?: number
-  /** Only for user-configured API endpoints (e.g. a local SearXNG). */
-  allowPrivate?: boolean
   /** Reject responses whose media type does not match. */
   allowedContentTypes?: RegExp
 }
@@ -167,11 +185,107 @@ export function classifyIp(value: string): IpClass {
   return 'invalid'
 }
 
+// ───────────────────────── host allowlist (user-configured) ─────────────────────────
+
+/**
+ * Normalize one allowlist entry to a bare lower-case host or CIDR. Accepts what
+ * users actually paste: full URLs, `host:port`, bracketed IPv6, and trailing
+ * dots. Returns '' for blank lines and `#` comments.
+ */
+export function normalizeHostRule(rule: string): string {
+  let s = String(rule || '').toLowerCase()
+  const hash = s.indexOf('#')
+  if (hash >= 0) s = s.slice(0, hash)
+  s = s.trim()
+  if (!s) return ''
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(s)) {
+    try {
+      s = new URL(s).hostname
+    } catch {
+      return ''
+    }
+  }
+  // CIDR first: `fd00::/8` must not be mistaken for an IPv6 host + port, and
+  // `10.0.0.0/8` must not be mistaken for a path.
+  const cidr = /^([^/]+)\/(\d{1,3})$/.exec(s)
+  if (cidr) return `${cidr[1].replace(/^\[|\]$/g, '')}/${cidr[2]}`
+  // Strip a path from `example.com/docs`.
+  if (s.includes('/')) s = s.slice(0, s.indexOf('/'))
+  if (s.startsWith('[')) {
+    s = s.slice(0, s.indexOf(']') >= 0 ? s.indexOf(']') + 1 : undefined)
+  } else if ((s.match(/:/g) || []).length === 1) {
+    const [hostPart, portPart] = s.split(':')
+    if (/^\d+$/.test(portPart)) s = hostPart
+  }
+  return s.replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+}
+
+/** IP literal → comparable integer, tagged with its version. Null for hosts. */
+function ipToBigInt(value: string): { version: 4 | 6; value: bigint } | null {
+  const raw = String(value || '').trim().replace(/^\[|\]$/g, '')
+  const version = isIP(raw)
+  if (version === 4) {
+    const n = parseIpv4(raw)
+    return n === null ? null : { version: 4, value: BigInt(n) }
+  }
+  if (version === 6) {
+    const groups = expandIpv6(raw)
+    if (!groups) return null
+    let n = 0n
+    for (const g of groups) n = (n << 16n) | BigInt(g)
+    return { version: 6, value: n }
+  }
+  return null
+}
+
+function ipInCidr(ip: string, cidr: string): boolean {
+  const slash = cidr.lastIndexOf('/')
+  if (slash <= 0) return false
+  const prefixRaw = cidr.slice(slash + 1).trim()
+  if (!/^\d{1,3}$/.test(prefixRaw)) return false
+  const base = ipToBigInt(cidr.slice(0, slash))
+  const target = ipToBigInt(ip)
+  if (!base || !target || base.version !== target.version) return false
+  const bits = base.version === 4 ? 32 : 128
+  const prefix = Number(prefixRaw)
+  if (prefix > bits) return false
+  if (prefix === 0) return true
+  const shift = BigInt(bits - prefix)
+  return (base.value >> shift) === (target.value >> shift)
+}
+
+function hostMatchesRule(host: string, ruleRaw: string): boolean {
+  const rule = normalizeHostRule(ruleRaw)
+  if (!rule) return false
+  const target = String(host || '').trim().replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase()
+  if (!target) return false
+  if (rule.includes('/')) return ipInCidr(target, rule)
+  if (isIP(rule)) {
+    const a = ipToBigInt(rule)
+    const b = ipToBigInt(target)
+    return !!a && !!b && a.version === b.version && a.value === b.value
+  }
+  // `*.example.com` = the domain itself + every subdomain.
+  if (rule.startsWith('*.')) {
+    const base = rule.slice(2)
+    return target === base || target.endsWith(`.${base}`)
+  }
+  // `.example.com` = subdomains only (NO_PROXY convention).
+  if (rule.startsWith('.')) return target.endsWith(rule)
+  return target === rule
+}
+
+/** True when `host` matches any user-configured allowlist entry. */
+export function isHostAllowlisted(host: string, rules?: string[]): boolean {
+  if (!rules || rules.length === 0) return false
+  return rules.some((rule) => hostMatchesRule(host, rule))
+}
+
 /**
  * Synchronous URL validation. Hostnames are checked against a small local-name
  * denylist here; `assertPublicHttpUrl` adds DNS resolution.
  */
-export function validateHttpUrl(raw: string, opts: { allowPrivate?: boolean } = {}): URL {
+export function validateHttpUrl(raw: string, opts: UrlSafetyOptions = {}): URL {
   let url: URL
   try {
     url = new URL(raw)
@@ -187,10 +301,13 @@ export function validateHttpUrl(raw: string, opts: { allowPrivate?: boolean } = 
   if (url.href.length > 8192) {
     throw new Error('URL 过长')
   }
-  if (opts.allowPrivate) return url
+  if (opts.allowPrivate || opts.blockPrivate === false) return url
 
   const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase()
   if (!host) throw new Error('无效的 URL')
+  // An explicitly allowlisted host is a user decision: skip both the local-name
+  // denylist and the literal-IP class check (DNS for it is skipped later too).
+  if (isHostAllowlisted(host, opts.allowedHosts)) return url
   if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     throw new Error('已阻止访问内网/本地地址')
   }
@@ -201,11 +318,15 @@ export function validateHttpUrl(raw: string, opts: { allowPrivate?: boolean } = 
 }
 
 /** Validate the URL and every address its hostname currently resolves to. */
-export async function assertPublicHttpUrl(raw: string, opts: { allowPrivate?: boolean } = {}): Promise<URL> {
+export async function assertPublicHttpUrl(raw: string, opts: UrlSafetyOptions = {}): Promise<URL> {
   const url = validateHttpUrl(raw, opts)
-  if (opts.allowPrivate) return url
+  if (opts.allowPrivate || opts.blockPrivate === false) return url
   const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
   if (isIP(host)) return url
+  // Allowlisted hostnames are trusted end-to-end: their DNS answer is not a
+  // destination we should second-guess (fake-IP proxies answer everything with
+  // a private range, and internal hosts legitimately resolve to private IPs).
+  if (isHostAllowlisted(host, opts.allowedHosts)) return url
   let addresses: Array<{ address: string }>
   try {
     addresses = await lookup(host, { all: true, verbatim: true })
@@ -213,7 +334,7 @@ export async function assertPublicHttpUrl(raw: string, opts: { allowPrivate?: bo
     throw new Error('域名解析失败')
   }
   if (!addresses.length) throw new Error('域名解析失败')
-  if (addresses.some((entry) => classifyIp(entry.address) !== 'public')) {
+  if (addresses.some((entry) => classifyIp(entry.address) !== 'public' && !isHostAllowlisted(entry.address, opts.allowedHosts))) {
     throw new Error('已阻止访问内网/本地地址')
   }
   return url
@@ -348,7 +469,11 @@ export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}):
       if (remaining <= 0) {
         return { ok: false, status: 0, contentType: '', finalUrl: current, text: '', error: '请求超时' }
       }
-      const url = await assertPublicHttpUrl(current, { allowPrivate: options.allowPrivate })
+      const url = await assertPublicHttpUrl(current, {
+        allowPrivate: options.allowPrivate,
+        blockPrivate: options.blockPrivate,
+        allowedHosts: options.allowedHosts,
+      })
       const response = await requestOnce(url, {
         method,
         headers,
@@ -418,12 +543,14 @@ export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}):
  */
 export async function fetchPage(
   url: string,
-  options: { timeoutMs?: number; maxBytes?: number; allowPrivate?: boolean } = {},
+  options: { timeoutMs?: number; maxBytes?: number } & UrlSafetyOptions = {},
 ): Promise<SafeFetchResult> {
   return safeFetch(url, {
     timeoutMs: options.timeoutMs,
     maxBytes: options.maxBytes,
     allowPrivate: options.allowPrivate,
+    blockPrivate: options.blockPrivate,
+    allowedHosts: options.allowedHosts,
     headers: {
       'user-agent': 'Mozilla/5.0 (compatible; OurCode-ide/0.6; +https://github.com/ourcode)',
       accept: 'text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5',

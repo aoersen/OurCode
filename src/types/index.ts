@@ -245,7 +245,9 @@ export interface ElectronAPI {
 
   // Checkpoints (AI edit snapshots)
   checkpointList: (sessionId: string) => Promise<import('@shared/types').Checkpoint[]>
-  checkpointCreate: (checkpoint: import('@shared/types').Checkpoint) => Promise<import('@shared/types').Checkpoint>
+  checkpointCreate: (checkpoint: import('@shared/types').Checkpoint) => Promise<{ ok: boolean }>
+  /** Pre-image content for one file of a checkpoint (fetched lazily for diffs). */
+  checkpointFileContent: (checkpointId: string, filePath: string) => Promise<string | null>
   checkpointDelete: (sessionId: string) => Promise<void>
   checkpointRevert: (checkpointId: string) => Promise<{ ok: boolean; restored: number; skipped?: number; error?: string }>
   checkpointListReverted: (sessionId: string) => Promise<string[]>

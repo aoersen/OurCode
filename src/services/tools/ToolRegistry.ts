@@ -1698,7 +1698,7 @@ export function createToolRegistry(): Tool[] {
         required: ['action'],
       },
       execute: async (args: Record<string, any>) => {
-        const { useConfigStore } = await import('@/stores/configStore')
+        const { useConfigStore, isConfigGroupEnabled } = await import('@/stores/configStore')
         const { useClawStore } = await import('@/stores/clawStore')
         const { switchClawModel, listGroupModelIds, currentGroupId } = await import('@/services/claw/modelSwitch')
         const cfg = useConfigStore.getState()
@@ -1718,7 +1718,9 @@ export function createToolRegistry(): Tool[] {
         for (const g of groups) {
           const ids = await listGroupModelIds(g)
           const mark = g.id === active ? '（当前）' : ''
-          lines.push(`${g.name}${mark}：${ids.join('、') || '（模型列表获取失败）'}`)
+          // 停用组仍在列表里可见（改开关要回 IDE），但标明不可用于切换。
+          const off = isConfigGroupEnabled(g) ? '' : '（已停用，不可切换）'
+          lines.push(`${g.name}${mark}${off}：${ids.join('、') || '（模型列表获取失败）'}`)
         }
         return `当前模型：${st?.modelId || '跟随组默认'}\n${lines.join('\n')}`
       },

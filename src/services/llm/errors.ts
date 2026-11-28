@@ -2,6 +2,26 @@ import type { ChatError } from '@/types'
 import { t } from '@/i18n'
 import { redactSecrets, type RedactSecretsOptions } from './redact'
 
+/** 余额/额度类错误：多数中转站与官方 API 都用 403 表示「额度不够」，与
+ *  真正鉴权失败（Key 错/无权限）同码。这里按响应体特征区分，避免把
+ *  「余额不足」误导成「无效的 API Key」。 */
+const QUOTA_PATTERNS: RegExp[] = [
+  /insufficient[_\s-]*user[_\s-]*quota/i,
+  /insufficient[_\s-]*quota/i,
+  /insufficient[_\s-]*(balance|funds|credit)/i,
+  /credit\s+balance\s+is\s+too\s+low/i,
+  /payment\s+required/i,
+  /arrears/i,
+  /预扣费/,
+  /余额/,
+  /剩余额度/,
+  /额度(不足|用完|已用尽|耗尽)/,
+]
+
+function isQuotaError(message: string): boolean {
+  return QUOTA_PATTERNS.some((re) => re.test(message))
+}
+
 /**
  * Parse an exception thrown by the LLM layer into a structured, user-friendly
  * ChatError. The adapters throw messages shaped like
@@ -32,6 +52,10 @@ export function parseLLMError(error: unknown, opts?: { redact?: RedactSecretsOpt
     message.includes('网络')
   ) {
     type = 'network'
+  } else if (isQuotaError(message)) {
+    // 余额/额度不足通常也是 403（DeepSeek / one-api / new-api 都这样回），必须先于
+    // auth 判定，否则会被显示成「无效的 API Key」，让人去反复核对密钥。
+    type = 'quota'
   } else if (code === 401 || code === 403) {
     type = 'auth'
   } else if (code === 408 || code === 429) {
@@ -49,6 +73,7 @@ export function parseLLMError(error: unknown, opts?: { redact?: RedactSecretsOpt
 
   const friendly = {
     auth: () => t('chat.errorAuth'),
+    quota: () => t('chat.errorQuota'),
     timeout: () => t('chat.errorTimeout'),
     network: () => t('chat.errorNetwork'),
     rate_limit: () => t('chat.errorRateLimit'),

@@ -158,7 +158,25 @@ export default function FileChangesPanel({ projectPath }: FileChangesPanelProps)
     let restoreSessionId: string | undefined
     let restorePath: string | undefined
     if (cpFile) {
-      original = cpFile.existed ? cpFile.content : ''
+      if (!cpFile.existed) {
+        // The AI created the file — an empty original (whole file added) is
+        // the correct diff.
+        original = ''
+      } else if (cpFile.snapshotFailed) {
+        original = ''
+        notice = '该文件的修改前快照未保存（文件过大或不可读），左侧仅展示当前内容。'
+      } else {
+        // The checkpoint list is metadata-only (pre-image contents stay in the
+        // main process — they can be tens of MB each), so fetch this one file's
+        // content on demand.
+        let fetched: string | null = null
+        try {
+          fetched = await window.electronAPI.checkpointFileContent(checkpoint!.id, cpFile.path)
+        } catch {
+          fetched = null
+        }
+        original = fetched ?? cpFile.content
+      }
     } else if (isReverted(change)) {
       // 已回退的文件：左侧展示回退前的 AI 版本（从恢复快照取回），这样
       // 「回退之后之前写的看不到了」不再成立 —— 差异视图里就能看到并找回。
@@ -181,8 +199,8 @@ export default function FileChangesPanel({ projectPath }: FileChangesPanelProps)
     try {
       const result = await window.electronAPI.readFile(absPath)
       modified = result.content
-    } catch {
-      modified = '(文件不存在)'
+    } catch (error) {
+      modified = /过大|too large/i.test(String(error)) ? '(文件过大，无法预览)' : '(文件不存在)'
     }
 
     const ext = change.fileName.split('.').pop() || ''

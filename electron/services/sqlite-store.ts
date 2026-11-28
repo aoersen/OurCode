@@ -20,6 +20,51 @@ function parseJsonField<T>(value: string | null | undefined, fallback: T): T {
   }
 }
 
+/** Minimal message shape the tool-call backfill needs. */
+interface ToolPairingMessage {
+  role: string
+  toolCalls?: Array<{ id: string }>
+  toolCallId?: string
+}
+
+/**
+ * Older builds never persisted `tool_call_id`, so standalone tool messages load
+ * without an id. `sanitizeToolPairing` then cannot answer the assistant's
+ * tool_calls and strips the entire tool history from the outgoing request — the
+ * model silently loses every file it read/edited once the app is restarted
+ * (and the context percentage looks like it shrank).
+ *
+ * The pairing is recoverable: the agent loop appends an assistant tool_calls
+ * message followed by its tool responses in call order. Assign each round's ids
+ * in order; messages that already carry an id are left untouched, so this is
+ * idempotent and safe to run on every load.
+ */
+export function backfillMessageToolCallIds<T extends ToolPairingMessage>(messages: T[]): T[] {
+  let pending: string[] = []
+  for (const m of messages) {
+    if (m.role === 'assistant') {
+      pending = (m.toolCalls ?? []).map((tc) => tc.id).filter((id) => !!id)
+      continue
+    }
+    if (m.role === 'tool') {
+      if (m.toolCallId) {
+        // Already paired (new-version row): consume its id so the remaining
+        // legacy rows in the same round keep their own order.
+        const at = pending.indexOf(m.toolCallId)
+        if (at >= 0) pending.splice(at, 1)
+      } else if (pending.length > 0) {
+        m.toolCallId = pending.shift()
+      }
+      continue
+    }
+    // A user/system turn ends the round: leftover ids belonged to calls whose
+    // responses never landed (interrupted run) — they stay unpaired and get
+    // stripped by the request sanitizer, which is the correct degradation.
+    pending = []
+  }
+  return messages
+}
+
 export class SQLiteStore {
   private db: Database.Database
   private crypto: CryptoService
@@ -61,6 +106,16 @@ export class SQLiteStore {
     if (!columns.some((c: any) => c.name === 'skip_tls_verify')) {
       this.db.exec("ALTER TABLE api_config_groups ADD COLUMN skip_tls_verify INTEGER DEFAULT 0")
     }
+    // Add api_format column if missing — the settings editor lets a group
+    // override its wire format, and dropping it on save silently reset custom
+    // gateways back to the provider's native format.
+    if (!columns.some((c: any) => c.name === 'api_format')) {
+      this.db.exec("ALTER TABLE api_config_groups ADD COLUMN api_format TEXT DEFAULT 'auto'")
+    }
+    // Add enabled column if missing (per-group master switch; old rows default on)
+    if (!columns.some((c: any) => c.name === 'enabled')) {
+      this.db.exec('ALTER TABLE api_config_groups ADD COLUMN enabled INTEGER DEFAULT 1')
+    }
     // Add edited_at column to chat_messages if missing
     const msgColumns = this.db.prepare("PRAGMA table_info(chat_messages)").all() as any[]
     const hasEditedAt = msgColumns.some((c: any) => c.name === 'edited_at')
@@ -78,6 +133,13 @@ export class SQLiteStore {
     }
     if (!msgColumns.some((c: any) => c.name === 'tool_results')) {
       this.db.exec("ALTER TABLE chat_messages ADD COLUMN tool_results TEXT DEFAULT '[]'")
+    }
+    // Standalone tool messages need their id back after a reload: without it the
+    // request builder can't pair them with the assistant's tool_calls and
+    // sanitizeToolPairing silently drops the whole tool history (the model
+    // "forgets" every file it read after an app restart).
+    if (!msgColumns.some((c: any) => c.name === 'tool_call_id')) {
+      this.db.exec("ALTER TABLE chat_messages ADD COLUMN tool_call_id TEXT DEFAULT ''")
     }
     // Add per-round LLM request timing/usage columns if missing (trajectory view:
     // one assistant message = one LLM round; these persist the round's wall-clock
@@ -259,6 +321,8 @@ export class SQLiteStore {
         custom_headers TEXT DEFAULT '{}',
         color TEXT DEFAULT '',
         sort_order INTEGER DEFAULT 0,
+        api_format TEXT DEFAULT 'auto',
+        enabled INTEGER DEFAULT 1,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -285,6 +349,7 @@ export class SQLiteStore {
         thinking TEXT DEFAULT '',
         tool_calls TEXT DEFAULT '[]',
         tool_results TEXT DEFAULT '[]',
+        tool_call_id TEXT DEFAULT '',
         attachments TEXT DEFAULT '[]',
         created_at INTEGER NOT NULL,
         FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
@@ -448,10 +513,13 @@ export class SQLiteStore {
       systemPrompt: row.system_prompt,
       defaultModel: row.default_model,
       provider: row.provider,
+        apiFormat: row.api_format || undefined,
         customHeaders: JSON.parse(row.custom_headers || '{}'),
         color: row.color || undefined,
         sortOrder: row.sort_order || 0,
         skipTlsVerify: !!row.skip_tls_verify,
+        // Old rows (and rows created before the switch existed) are enabled.
+        enabled: row.enabled === 0 || row.enabled === '0' ? false : true,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
     }))
@@ -469,7 +537,7 @@ export class SQLiteStore {
         UPDATE api_config_groups
         SET name = ?, base_url = ?, api_key_encrypted = ?, system_prompt = ?,
             default_model = ?, provider = ?, custom_headers = ?, color = ?, sort_order = ?,
-            skip_tls_verify = ?, updated_at = ?
+            skip_tls_verify = ?, api_format = ?, enabled = ?, updated_at = ?
         WHERE id = ?
       `).run(
         group.name,
@@ -482,14 +550,17 @@ export class SQLiteStore {
         group.color || '',
         group.sortOrder || 0,
         group.skipTlsVerify ? 1 : 0,
+        group.apiFormat || 'auto',
+        group.enabled === false ? 0 : 1,
         now,
         id
       )
     } else {
       this.db.prepare(`
         INSERT INTO api_config_groups (id, name, base_url, api_key_encrypted, system_prompt,
-          default_model, provider, custom_headers, color, sort_order, skip_tls_verify, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          default_model, provider, custom_headers, color, sort_order, skip_tls_verify,
+          api_format, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         group.name,
@@ -502,6 +573,8 @@ export class SQLiteStore {
         group.color || '',
         group.sortOrder || 0,
         group.skipTlsVerify ? 1 : 0,
+        group.apiFormat || 'auto',
+        group.enabled === false ? 0 : 1,
         now,
         now
       )
@@ -510,6 +583,7 @@ export class SQLiteStore {
     return {
       ...group,
       id,
+      enabled: group.enabled !== false,
       createdAt: existing ? (this.db.prepare('SELECT created_at FROM api_config_groups WHERE id = ?').get(id) as any).created_at : now,
       updatedAt: now,
     }
@@ -546,10 +620,25 @@ export class SQLiteStore {
                  ORDER BY updated_at DESC`
             ).all() as any[])
 
-    // Load all messages in one query and bucket by session, instead of one
-    // query per session (N+1) — opening the sidebar with many sessions used to
-    // run a SELECT per session on the main process.
-    const allMessages = this.db.prepare('SELECT * FROM chat_messages ORDER BY session_id, sort_order ASC').all() as any[]
+    // Load only the messages of the sessions being returned. The old query read
+    // EVERY message in the database and parsed the rows of the other window's
+    // sessions too — a long-lived profile grows office/worker histories to tens
+    // of thousands of rows, so the main window paid seconds of SQLite + JSON
+    // parsing on startup and then shipped a ~200 MB object through IPC.
+    // Chunked IN list: SQLite builds with the legacy parameter cap allow 999
+    // bind values, and a profile can accumulate more sessions than that.
+    const sessionIds = sessions.map((s) => s.id)
+    const allMessages: any[] = []
+    const MESSAGE_ID_BATCH = 500
+    for (let i = 0; i < sessionIds.length; i += MESSAGE_ID_BATCH) {
+      const batch = sessionIds.slice(i, i + MESSAGE_ID_BATCH)
+      const placeholders = batch.map(() => '?').join(',')
+      allMessages.push(
+        ...(this.db.prepare(
+          `SELECT * FROM chat_messages WHERE session_id IN (${placeholders}) ORDER BY session_id, sort_order ASC`
+        ).all(...batch) as any[])
+      )
+    }
     const messagesBySession = new Map<string, any[]>()
     for (const msg of allMessages) {
       const bucket = messagesBySession.get(msg.session_id)
@@ -602,8 +691,9 @@ export class SQLiteStore {
       model: session.model,
       modelParams: JSON.parse(session.model_params || '{}'),
       compactionInProgress: false,
-        messages: messages.map(msg => {
+        messages: backfillMessageToolCallIds(messages.map(msg => {
           const toolResults = parseJsonField<ChatMessage['toolResults']>(msg.tool_results, undefined)
+          const toolCalls = parseJsonField<ChatMessage['toolCalls']>(msg.tool_calls, undefined)
           const attachments = parseJsonField<ChatMessage['attachments']>(
             msg.attachments ? msg.attachments : '', undefined
           )
@@ -617,9 +707,7 @@ export class SQLiteStore {
             attachments: attachments?.length ? attachments : undefined,
             thinking: msg.thinking ? msg.thinking : undefined,
             editedAt: msg.edited_at || undefined,
-            toolCalls: parseJsonField<ChatMessage['toolCalls']>(msg.tool_calls, undefined)?.length
-              ? parseJsonField<ChatMessage['toolCalls']>(msg.tool_calls, undefined)
-              : undefined,
+            toolCalls: toolCalls?.length ? toolCalls : undefined,
             toolResults: toolResults?.length ? toolResults : undefined,
             toolCallId: msg.tool_call_id || (toolResults?.[0]?.toolCallId) || undefined,
             requestStartedAt: msg.request_started_at || undefined,
@@ -629,8 +717,7 @@ export class SQLiteStore {
             requestTokensOut: msg.request_tokens_out || undefined,
             createdAt: msg.created_at,
           }
-        }),
-        createdAt: session.created_at,
+        })),        createdAt: session.created_at,
         updatedAt: session.updated_at,
         activeBranchId: session.active_branch_id || undefined,
         branches: branches.length > 0 ? branches : undefined,
@@ -656,9 +743,10 @@ export class SQLiteStore {
         planContent: session.plan_content || undefined,
         planStatus: (session.plan_status || 'none') as 'none' | 'pending_approval' | 'approved' | 'canceled',
         projectPath: session.project_path || undefined,
-        agentRuns: parseJsonField<AgentRun[]>(session.agent_runs, []).length
-          ? parseJsonField<AgentRun[]>(session.agent_runs, [])
-          : undefined,
+        agentRuns: (() => {
+          const runs = parseJsonField<AgentRun[]>(session.agent_runs, [])
+          return runs.length ? runs : undefined
+        })(),
         summary: session.summary || undefined,
         summaryMessageCount: session.summary_message_count || undefined,
         mode: (session.mode === 'office' ? 'office' : 'main') as 'main' | 'office',
@@ -758,8 +846,8 @@ export class SQLiteStore {
     // save. Upserting keeps unchanged rows intact and only deletes rows that
     // disappeared from the incoming list (message deleted / history edited).
     const upsertMsg = this.db.prepare(`
-      INSERT INTO chat_messages (id, session_id, role, content, sort_order, context_files, token_count, thinking, tool_calls, tool_results, attachments, edited_at, request_started_at, request_duration_ms, request_tokens_in, request_tokens_out, ttft_ms, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO chat_messages (id, session_id, role, content, sort_order, context_files, token_count, thinking, tool_calls, tool_results, tool_call_id, attachments, edited_at, request_started_at, request_duration_ms, request_tokens_in, request_tokens_out, ttft_ms, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         session_id = excluded.session_id,
         role = excluded.role,
@@ -770,6 +858,9 @@ export class SQLiteStore {
         thinking = excluded.thinking,
         tool_calls = excluded.tool_calls,
         tool_results = excluded.tool_results,
+        -- A save that carries no id (message loaded by an old renderer) must not
+        -- wipe an id already stored by this or a newer version.
+        tool_call_id = COALESCE(NULLIF(excluded.tool_call_id, ''), tool_call_id),
         -- NULL means "this save carries no attachment payload" (the renderer
         -- strips base64 once it is durable) — keep the stored copy then.
         attachments = COALESCE(excluded.attachments, attachments),
@@ -794,6 +885,7 @@ export class SQLiteStore {
           msg.thinking ? msg.thinking : '',
           JSON.stringify(msg.toolCalls || []),
           JSON.stringify(msg.toolResults || []),
+          msg.toolCallId || '',
           msg.attachments?.length ? JSON.stringify(msg.attachments) : null,
           msg.editedAt || 0,
           msg.requestStartedAt || 0,
@@ -997,14 +1089,52 @@ export class SQLiteStore {
     const rows = this.db.prepare(
       'SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at ASC'
     ).all(sessionId) as any[]
-    return rows.map((row) => ({
+    return rows.map((row) => this.checkpointFromRow(row))
+  }
+
+  private checkpointFromRow(row: any): Checkpoint {
+    return {
       id: row.id,
       sessionId: row.session_id,
       createdAt: row.created_at,
       label: row.label || '',
       messageId: row.message_id || undefined,
       files: parseJsonField<Checkpoint['files']>(row.files, []),
+    }
+  }
+
+  /**
+   * Renderer-facing checkpoint list. The stored file *contents* are the bulk of
+   * a checkpoint (a binary pre-image can be tens of MB) and the UI only needs
+   * them when the user opens a diff — shipping every pre-image over IPC on each
+   * session switch froze the window on long-lived profiles. Contents are
+   * fetched one file at a time through `getCheckpointFileContent`.
+   */
+  getCheckpointSummaries(sessionId: string): Checkpoint[] {
+    return this.getCheckpoints(sessionId).map((cp) => ({
+      ...cp,
+      files: cp.files.map((f) => ({
+        path: f.path,
+        content: '',
+        existed: f.existed,
+        ...(f.snapshotFailed ? { snapshotFailed: true } : {}),
+      })),
     }))
+  }
+
+  getCheckpoint(id: string): Checkpoint | null {
+    const row = this.db.prepare('SELECT * FROM checkpoints WHERE id = ?').get(id) as any
+    return row ? this.checkpointFromRow(row) : null
+  }
+
+  /** One pre-image's content, for the diff preview ('' when the file did not
+   *  exist or the snapshot has no readable content). */
+  getCheckpointFileContent(checkpointId: string, filePath: string): string | null {
+    const row = this.db.prepare('SELECT files FROM checkpoints WHERE id = ?').get(checkpointId) as any
+    if (!row) return null
+    const files = parseJsonField<Checkpoint['files']>(row.files, [])
+    const found = files.find((f) => f.path === filePath)
+    return found ? found.content : null
   }
 
   addCheckpoint(checkpoint: Omit<Checkpoint, 'createdAt'> & { createdAt?: number }): Checkpoint {

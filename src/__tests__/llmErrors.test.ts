@@ -7,6 +7,21 @@ describe('parseLLMError classification', () => {
     expect(parseLLMError(new Error('API 请求失败 (403): forbidden')).type).toBe('auth')
   })
 
+  it('classifies balance/quota failures as quota (403 from DeepSeek / one-api relays)', () => {
+    // Real body captured from the 一人公司 run: same 403 status as an invalid
+    // key, but the account simply ran out of prepaid balance.
+    const err = parseLLMError(new Error(
+      'DeepSeek API error (403): {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.001806, 需要预扣费额度: ¥0.097426","type":"new_api_error","code":"insufficient_user_quota"}}'
+    ))
+    expect(err.type).toBe('quota')
+    expect(err.code).toBe(403)
+    expect(err.message).toContain('余额')
+
+    expect(parseLLMError(new Error('API 请求失败 (429): {"error":{"code":"insufficient_quota"}}')).type).toBe('quota')
+    expect(parseLLMError(new Error('API 请求失败 (400): 账户余额不足')).type).toBe('quota')
+    expect(parseLLMError(new Error('API 请求失败 (403): credit balance is too low')).type).toBe('quota')
+  })
+
   it('classifies 408/429 as rate_limit', () => {
     expect(parseLLMError(new Error('API 请求失败 (429): too many')).type).toBe('rate_limit')
     expect(parseLLMError(new Error('API 请求失败 (408): the server timed out')).type).toBe('rate_limit')

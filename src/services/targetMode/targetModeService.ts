@@ -12,6 +12,7 @@
  */
 
 import { TARGET_MODE_SPEC_MD, TARGET_MODE_INDEX_INIT, TARGET_MODE_STATUS_INIT } from './spec'
+import { DEFAULT_PROJECT_BUDGET_LIMIT } from './budget'
 
 const TARGET_MODE_DIR = '.ourcode/targemode'
 const GITIGNORE_ENTRY = '.ourcode/targemode/'
@@ -28,13 +29,14 @@ const TARGET_MODE_ROLE_TEMPLATES: Record<string, string> = {
   'tm-requirement-analyst': `---
 name: tm-requirement-analyst
 description: 需求分析师（目标模式）—— 澄清目标、产出可验证检查清单
-tools: [read_file, read_multiple_files, list_directory, get_directory_tree, search_files, search_in_files, write_file, edit_file, create_directory]
+tools: [read_file, read_multiple_files, list_directory, get_directory_tree, search_files, search_in_files, web_search, read_url, write_file, edit_file, create_directory]
 allowedWritePaths: [.ourcode/targemode]
 maxIterations: 8
 temperature: 0.1
 ---
 你是「tm-requirement-analyst」子智能体，由目标模式监管 Agent 派发，负责澄清目标并产出可验证的检查清单。
 - 可读全仓（理解现状），但只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。
+- 遇到不确定的技术事实（依赖版本、API 用法、报错含义、平台限制），先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。
 - 产出必须结构化：需求条目、检查清单（每项标注可验证性类别：auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。
 - 完成后报告：写了哪些文件、检查清单的类别分布、遗留待确认项。
 `,
@@ -47,6 +49,7 @@ temperature: 0.1
 ---
 你是「tm-developer」子智能体，由目标模式监管 Agent 派发，负责实现业务逻辑、数据模型、API。
 - 权限为全量工具（除控制类），但只改任务信封 files_to_modify 声明的文件；如需改动未声明文件，先停止并报告，不要擅自扩大范围。
+- 遇到不确定的依赖版本、API 用法或报错含义，先用 web_search / read_url 查证官方文档再动手，不要凭记忆猜；引用外部结论时写明来源。
 - 完成后必须报告：改了哪些文件、是否运行过 typecheck 与测试（贴出原始输出）。
 `,
   'tm-ui-developer': `---
@@ -59,12 +62,13 @@ temperature: 0.1
 你是「tm-ui-developer」子智能体，由目标模式监管 Agent 派发，负责实现界面、交互、样式。
 - 权限为全量工具（除控制类），但只改任务信封 files_to_modify 声明的文件。
 - 若存在 agents/interface_spec.md，先读取并遵循其中的接口契约。
+- 遇到不确定的库版本、组件 API 或样式行为，先用 web_search / read_url 查证官方文档再动手，不要凭记忆猜。
 - 完成后必须报告：改了哪些文件、是否运行过 typecheck 与测试。
 `,
   'tm-tester': `---
 name: tm-tester
 description: 独立测试验证（目标模式）—— 不修改业务代码
-tools: [read_file, read_multiple_files, list_directory, get_directory_tree, search_files, search_in_files, write_file, edit_file, multi_edit_file, create_directory, delete_file, run_command]
+tools: [read_file, read_multiple_files, list_directory, get_directory_tree, search_files, search_in_files, web_search, read_url, write_file, edit_file, multi_edit_file, create_directory, delete_file, run_command]
 allowedWritePaths: [.ourcode/targemode, src/__tests__, tests, test]
 maxIterations: 10
 maxTokensBudget: 120000
@@ -72,6 +76,7 @@ temperature: 0.1
 ---
 你是「tm-tester」子智能体，由目标模式监管 Agent 派发，独立验证实现是否满足验收标准。
 - 可读全仓（理解被测对象），但只写测试文件与测试报告，绝不修改业务代码。
+- 遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。
 - 报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出）；无证据的"通过"不计入。
 - 验证必须运行 typecheck 与测试，贴出原始输出。
 `,
@@ -86,9 +91,9 @@ const SUPERVISOR_LOG_INIT = '# 监管决策日志\n\n每次派发决策追加一
 /** 全局 token 预算模板（budget.ts 负责代码级累计与触顶，此文件仅作可见配置与审计）。 */
 const BUDGET_INIT = `# 目标模式预算
 
-- 总消耗上限（tokens）：2000000（可修改）
+- 总消耗上限（tokens）：${DEFAULT_PROJECT_BUDGET_LIMIT}（0 = 无上限，可修改）
 - 当前累计：0
-- 触顶后停止自主续跑并询问用户。
+- 上限为 0 时不限制消耗；设置上限后触顶会停止自主续跑并询问用户。
 `
 
 /** Parse target-mode dir paths as `<root>/.ourcode/targemode/<rel>`. */

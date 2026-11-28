@@ -9,12 +9,15 @@
  * and neither could explain WHY the number was what it was. Here the accounting
  * happens once, in one pure function, and every surface renders the same object.
  *
- * Accounting rules (kept identical to the request path on purpose):
- *  - `used` is `estimateContextTokens` — real provider usage of the last
- *    response as the baseline plus an estimate for messages added since — with
- *    one correction: before any provider baseline exists that estimate only
- *    covers MESSAGES, so the observed system+tools prefix is added on top
- *    (otherwise the ring under-reports the fixed per-request cost).
+ * Accounting rules:
+ *  - `used` is `estimateContextTokens` when a provider baseline exists — real
+ *    usage of the last response plus an estimate for messages added since.
+ *    Before the first response it is the request-view total below (system +
+ *    summary + compacted history), so the number does not start high on stored
+ *    file bodies and then "drop" when the real baseline arrives.
+ *  - The history segment is the REQUEST view: old oversized tool results and
+ *    old write/edit arguments are compacted exactly like the request builder,
+ *    never the raw stored transcript (which can be several times larger).
  *  - `window` is `getContextWindow` — user model config → curated table →
  *    vendor catalog → 128K, the same resolution trimming/compaction uses, so
  *    the displayed percentage and the compaction trigger can never diverge.
@@ -24,7 +27,7 @@
  *    first request of this process it is unknown, and `prefixPending` says so
  *    instead of silently blaming history for the missing tokens.
  */
-import { estimateContextTokens, estimateSessionHistoryTokens, estimateTokens, toolResultCompactOptionsFor } from '@/stores/chatStore'
+import { estimateContextTokens, estimateRequestViewHistoryTokens, estimateTokens, toolResultCompactOptionsFor } from '@/stores/chatStore'
 import { buildSummaryBlock } from './compaction'
 import { getContextWindow } from './modelDefaults'
 import { getStablePrefixTokens } from './contextBreakdown'
@@ -42,7 +45,9 @@ export interface ContextUsageSegments {
   system: number
   /** LLM summary that replaces the pre-boundary history at request time. */
   summary: number
-  /** Stored messages after the compaction boundary, seen as the request sees them. */
+  /** Request-view history after the compaction boundary: stored messages as
+   *  the next request sees them (old tool results AND old write/edit bodies
+   *  compacted). Also the basis of `used` before the first provider baseline. */
   history: number
   /** Reality minus estimates: provider-reported baseline vs. our segment sums. */
   other: number
@@ -105,27 +110,53 @@ export function computeContextUsage(session: ContextUsageSession, customModels?:
   // Request view of the history: everything after the compaction boundary, with
   // old oversized tool results collapsed exactly like the request path does.
   const opts = toolResultCompactOptionsFor(session)
-  const summarized = Math.min(session.summaryMessageCount ?? 0, session.messages.length)
-  const summaryTokens = session.summary ? estimateTokens(buildSummaryBlock(session.summary)) : 0
-  const historyTokens = estimateSessionHistoryTokens(session.messages.slice(summarized), opts)
+  // Same boundary condition as the request builder: the summary only replaces
+  // the pre-boundary history when BOTH are present.
+  const summarized = session.summary && session.summaryMessageCount
+    ? Math.min(session.summaryMessageCount, session.messages.length)
+    : 0
+  const summaryTokens = summarized > 0 && session.summary
+    ? estimateTokens(buildSummaryBlock(session.summary))
+    : 0
   const prefix = getStablePrefixTokens(session.id)
   const systemTokens = prefix ?? 0
-  // `estimateContextTokens` only sums MESSAGES. Once the provider reported a
-  // baseline, that baseline already contains the system+tools prefix — but
-  // before the first response it doesn't, and the ring would under-report the
-  // fixed cost of every request (~10–20K tokens) as if the window were emptier
-  // than it is. Add the observed prefix only in the baseline-less case.
   const hasBaseline = (session.lastContextTokens ?? 0) > 0 && (session.lastContextMessageCount ?? 0) > 0
-  const used = hasBaseline ? messageTokens : messageTokens + systemTokens
+
+  // The request the next turn will actually send: old oversized tool results
+  // and consumed write/edit bodies are collapsed exactly like the request
+  // builder does. Both modes use this view — after a restart (no baseline) the
+  // old stored-transcript estimate counted file bodies the request never
+  // carried, so the ring started high and "dropped" on the first real response.
+  const historyTokens = estimateRequestViewHistoryTokens(session.messages.slice(summarized), opts)
+  const estimatedTotal = systemTokens + summaryTokens + historyTokens
+  // With a baseline the provider number is the authority (it already contains
+  // system+tools and may include cache/output tokens the segments can't see).
+  const used = hasBaseline ? messageTokens : estimatedTotal
   const ratio = window > 0 ? used / window : 0
 
   const maxOutput = session.modelParams?.maxTokens ?? 0
   const reserve = maxOutput > 0 ? maxOutput : Math.floor(window * 0.2)
 
-  // `used` is the authority (it may carry provider-reported output tokens and
-  // cache reads the segments can't see) — the remainder goes to `other` rather
-  // than making the segments add up to something the ring doesn't show.
-  const other = Math.max(0, used - systemTokens - summaryTokens - historyTokens)
+  // `used` is the authority in baseline mode (it may carry provider-reported
+  // output tokens and cache reads the segments can't see) — the remainder goes
+  // to `other`. When the estimates overshoot it (provider tokenization, a
+  // stale prefix, a request the sanitizer had to trim), shave the most
+  // speculative bucket first so the parts cannot claim more than the whole.
+  let segSystem = systemTokens
+  let segSummary = summaryTokens
+  let segHistory = historyTokens
+  if (hasBaseline) {
+    let overflow = Math.max(0, segSystem + segSummary + segHistory - used)
+    const cut = (value: number): number => {
+      const take = Math.min(overflow, value)
+      overflow -= take
+      return value - take
+    }
+    segHistory = cut(segHistory)
+    segSummary = cut(segSummary)
+    segSystem = cut(segSystem)
+  }
+  const other = Math.max(0, used - segSystem - segSummary - segHistory)
 
   return {
     used,
@@ -136,7 +167,7 @@ export function computeContextUsage(session: ContextUsageSession, customModels?:
     reserve,
     compactionAt: Math.floor(window * CONTEXT_WARNING_RATIO),
     source: (session.lastContextTokens ?? 0) > 0 && (session.lastContextMessageCount ?? 0) > 0 ? 'real' : 'estimated',
-    segments: { system: systemTokens, summary: summaryTokens, history: historyTokens, other },
+    segments: { system: segSystem, summary: segSummary, history: segHistory, other },
     prefixPending: prefix == null,
   }
 }

@@ -19,9 +19,22 @@
  * 100M-token project could reset its own accounting simply by restarting.
  */
 
-const DEFAULT_LIMIT = 2_000_000
+/** 0 = 无上限（默认）。只有用户在公司看板明确填入数字时才启用预算熔断。 */
+export const DEFAULT_PROJECT_BUDGET_LIMIT = 0
+const DEFAULT_LIMIT = DEFAULT_PROJECT_BUDGET_LIMIT
 /** Persist the running total at most this often (usage events arrive per round). */
 const PERSIST_DEBOUNCE_MS = 5_000
+
+/** 员工单次派发上限直接同步用户设置的项目预算上限：
+ *  - 项目无上限（limit <= 0）→ 返回 null，员工不设 token 上限；
+ *  - 项目有上限 → 上限 = min(项目上限, 当前剩余预算)，预算耗尽返回 0
+ *    （调用方在首轮请求前即停止）。
+ *  不再使用固定 400k，也不额外按比例打折——用户设多少，员工就用多少。 */
+export function computeWorkerDispatchCap(limit: number, remaining: number): number | null {
+  if (!Number.isFinite(limit) || limit <= 0) return null
+  if (!Number.isFinite(remaining) || remaining <= 0) return 0
+  return Math.min(Math.floor(limit), Math.floor(remaining))
+}
 
 interface BudgetState {
   projectPath: string
@@ -115,14 +128,18 @@ export function initBudgetTracking(sessionId: string, projectPath: string): void
   ensureState(sessionId, projectPath || '')
 }
 
-/** Parse a user-entered limit: plain integer tokens, or `N`/`N.N` with an
- *  `m`/`M` (million) suffix. Returns null when unparseable or non-positive. */
+/** Parse a user-entered limit: plain integer tokens, `N`/`N.N` with an
+ *  `m`/`M` (million) suffix, or an explicit unlimited keyword. `0` (and
+ *  `无上限 / 不限制 / unlimited`) means no cap and is returned as 0.
+ *  Returns null only when the input is unparseable. */
 export function parseBudgetLimitInput(raw: string): number | null {
   const text = raw.trim().replace(/,/g, '')
+  if (!text) return null
+  if (/^(无上限|不限制|不限|unlimited)$/i.test(text)) return 0
   const m = text.match(/^(\d+(?:\.\d+)?)\s*(m|百万)?$/i)
   if (!m) return null
   const value = parseFloat(m[1]) * (m[2] ? 1_000_000 : 1)
-  if (!Number.isFinite(value) || value <= 0) return null
+  if (!Number.isFinite(value) || value < 0) return null
   return Math.round(value)
 }
 
@@ -145,13 +162,13 @@ async function writeBudgetFile(projectPath: string, limit: number, used: number)
   // so a rewrite also cleans it up.
   const LIMIT_LINE_RE = /^.*总消耗上限（tokens）[：:]\s*\d+[^\n]*$/m
   const USED_LINE_RE = /^.*当前累计[：:]\s*\d+[^\n]*$/m
-  const limitLine = `- 总消耗上限（tokens）：${Math.round(limit)}（可修改）`
+  const limitLine = `- 总消耗上限（tokens）：${Math.round(limit)}（0 = 无上限，可修改）`
   const usedLine = `- 当前累计：${Math.round(used)}`
 
   let next = content
   if (LIMIT_LINE_RE.test(next)) next = next.replace(LIMIT_LINE_RE, limitLine)
   else if (next.trim()) next = next.replace(/\r?\n*$/, '\n') + `${limitLine}\n`
-  else next = `# 目标模式预算\n\n${limitLine}\n${usedLine}\n- 触顶后停止自主续跑并询问用户。\n`
+  else next = `# 目标模式预算\n\n${limitLine}\n${usedLine}\n- 上限为 0 时不限制消耗；设置上限后触顶会停止自主续跑并询问用户。\n`
 
   if (USED_LINE_RE.test(next)) next = next.replace(USED_LINE_RE, usedLine)
   else next = next.replace(/\r?\n*$/, '\n') + `${usedLine}\n`
@@ -196,7 +213,7 @@ export async function setBudgetLimit(sessionId: string, limit: number): Promise<
   const s = key ? budgets.get(key) : undefined
   if (!key || !s || !s.projectPath) return false
   const rounded = Math.round(limit)
-  if (!Number.isFinite(rounded) || rounded <= 0) return false
+  if (!Number.isFinite(rounded) || rounded < 0) return false
 
   const ok = await writeBudgetFile(s.projectPath, rounded, s.used)
   if (!ok) return false
@@ -219,7 +236,7 @@ function accumulate(sessionId: string, projectPath: string, tokens: number): voi
 export function budgetExceeded(sessionId: string): boolean {
   const key = sessionProjects.get(sessionId)
   const s = key ? budgets.get(key) : undefined
-  return !!s && s.used >= s.limit
+  return !!s && s.limit > 0 && s.used >= s.limit
 }
 
 /**

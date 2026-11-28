@@ -312,6 +312,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Checkpoints
   checkpointList: (sessionId: string) => ipcRenderer.invoke('checkpoint:list', sessionId),
   checkpointCreate: (checkpoint: any) => ipcRenderer.invoke('checkpoint:create', checkpoint),
+  checkpointFileContent: (checkpointId: string, filePath: string) =>
+    ipcRenderer.invoke('checkpoint:fileContent', checkpointId, filePath),
   checkpointDelete: (sessionId: string) => ipcRenderer.invoke('checkpoint:delete', sessionId),
   checkpointRevert: (checkpointId: string) => ipcRenderer.invoke('checkpoint:revert', checkpointId),
   checkpointListReverted: (sessionId: string) => ipcRenderer.invoke('checkpoint:listReverted', sessionId),

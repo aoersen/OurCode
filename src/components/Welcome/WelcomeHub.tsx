@@ -17,9 +17,11 @@ import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
 import { useWelcomeEnv, useWelcomeProjects } from './useWelcomeData'
+import { useWelcomeModelPicker } from './useWelcomeModelPicker'
 import { projectName, type WelcomeProjectSummary } from './welcomeUtils'
 import ProjectContextBar from './ProjectContextBar'
 import WelcomeComposer from './WelcomeComposer'
+import WelcomeModelPicker from './WelcomeModelPicker'
 import ActionRow from './ActionRow'
 import StarterRail from './StarterRail'
 import EnvLine from './EnvLine'
@@ -52,6 +54,10 @@ export default function WelcomeHub() {
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const composerRef = useRef<HTMLDivElement>(null)
+  // Model choice belongs to the page, not to Settings: the picker edits the
+  // same "last model per provider" slot a new session is seeded from.
+  const modelPicker = useWelcomeModelPicker()
+  const modelChipRef = useRef<HTMLButtonElement>(null)
 
   // Another entry point may bind a new empty session to a different project
   // while this page stays mounted (e.g. 项目卡片 → 新建对话): follow it.
@@ -226,9 +232,11 @@ export default function WelcomeHub() {
             value={input}
             onChange={setInput}
             onSubmit={() => void send()}
-            modelLabel={env.modelLabel}
+            modelLabel={modelPicker.label}
             modelConfigured={env.modelConfigured}
-            onConfigureModel={openModelSettings}
+            onToggleModelPicker={modelPicker.toggle}
+            modelPickerOpen={modelPicker.open}
+            modelChipRef={modelChipRef}
             projectName={selectedProject?.name ?? ''}
             onOpenProjectSwitcher={() => setSwitcherOpen(true)}
             autoFocus
@@ -244,6 +252,26 @@ export default function WelcomeHub() {
         {/* ⑥ Is this environment usable */}
         <EnvLine env={env} />
       </div>
+
+      {/* Model picker floats above the page (portalled, fixed) so the launch
+          pad never reflows when it opens. */}
+      {modelPicker.open && (
+        <WelcomeModelPicker
+          anchorRef={modelChipRef}
+          groups={modelPicker.groups}
+          group={modelPicker.group}
+          currentModelId={modelPicker.modelId}
+          models={modelPicker.models}
+          isLoading={modelPicker.isLoading}
+          error={modelPicker.error}
+          onSelectGroup={modelPicker.selectGroup}
+          onSelectModel={modelPicker.selectModel}
+          onToggleFavorite={modelPicker.toggleFavorite}
+          onRefresh={modelPicker.refresh}
+          onOpenSettings={modelPicker.openSettings}
+          onClose={modelPicker.close}
+        />
+      )}
     </div>
   )
 }

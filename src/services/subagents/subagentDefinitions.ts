@@ -38,6 +38,11 @@ export const CONTROL_TOOLS = new Set([
   'restore_changes',
 ])
 
+/** 联网查证工具：只读、不碰工作区。公司角色（员工会话 / tm-* 角色）一律放行，
+ *  即使老项目里已生成的角色文件 tools 白名单没有列出它们——「不确定先查证」是
+ *  公司工作流的一部分，不能因为角色模板版本落后而失效。 */
+const WEB_RESEARCH_TOOLS = new Set(['web_search', 'read_url'])
+
 /** Tools whose `path` argument must stay inside allowedPaths (when configured). */
 const WRITE_PATH_TOOLS = new Set([
   'write_file', 'edit_file', 'delete_file', 'create_directory', 'multi_edit_file',
@@ -130,9 +135,11 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     systemPrompt:
       '你是「requirement-analyst」子智能体，负责澄清目标、产出可验证的检查清单与实施方案。' +
       '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
+      '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
       '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
+      'web_search', 'read_url',
       'write_file', 'edit_file', 'create_directory',
     ],
     // 可读全仓（allowedReadPaths 未声明 → 读不限），只写目标模式状态目录。
@@ -145,9 +152,11 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     systemPrompt:
       '你是「tm-requirement-analyst」子智能体，负责澄清目标、产出可验证的检查清单与实施方案。' +
       '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
+      '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
       '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
+      'web_search', 'read_url',
       'write_file', 'edit_file', 'create_directory',
     ],
     allowedWritePaths: ['.ourcode/targemode'],
@@ -159,9 +168,11 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     systemPrompt:
       '你是「tester」子智能体，负责独立验证实现是否满足验收标准。' +
       '你只写测试文件与测试报告，绝不修改业务代码。' +
+      '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
       '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
+      'web_search', 'read_url',
       'write_file', 'edit_file', 'multi_edit_file', 'create_directory', 'delete_file', 'run_command', 'read_terminal_output', 'stop_terminal',
     ],
     // 可读全仓（读不限），只写测试目录与目标模式报告目录。具体测试路径随项目
@@ -176,9 +187,11 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     systemPrompt:
       '你是「tm-tester」子智能体，负责独立验证实现是否满足验收标准。' +
       '你只写测试文件与测试报告，绝不修改业务代码。' +
+      '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
       '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
+      'web_search', 'read_url',
       'write_file', 'edit_file', 'multi_edit_file', 'create_directory', 'delete_file', 'run_command', 'read_terminal_output', 'stop_terminal',
     ],
     allowedWritePaths: ['.ourcode/targemode', 'src/__tests__', 'tests', 'test'],
@@ -502,12 +515,20 @@ export class SubagentGuard {
     return this.mcpDenied(name) || this.grantSource() !== undefined
   }
 
+  /** 公司角色的联网查证是否常开：员工会话（workerMode）与目标模式 tm-* 角色。
+   *  只读联网不是授权面（不改文件、不改工作区），因此不受旧版角色文件白名单约束。 */
+  private webResearchAllowed(name: string): boolean {
+    return WEB_RESEARCH_TOOLS.has(name) &&
+      (this.opts.workerMode === true || this.def.name.startsWith('tm-'))
+  }
+
   toolAllowed(name: string): boolean {
     // Control tools follow the workerMode rule, not the role's tools list:
     // workers must be able to report (send_message), delegate read-only
     // research (run_subagent) and undo their own bad edit (restore_changes).
     if (CONTROL_TOOLS.has(name)) return this.controlAllowed(name)
     if (this.mcpBlockedByPolicy(name)) return false
+    if (this.webResearchAllowed(name)) return true
     if (this.def.tools == null) return true
     // skill__ tools only load instructions — harmless for any subagent
     if (name.startsWith('skill__')) return true
@@ -529,7 +550,7 @@ export class SubagentGuard {
       }
       return null
     }
-    if (this.def.tools != null && !this.def.tools.includes(name) && !name.startsWith('skill__')) {
+    if (this.def.tools != null && !this.def.tools.includes(name) && !name.startsWith('skill__') && !this.webResearchAllowed(name)) {
       return `工具 "${name}" 不在子智能体「${this.def.name}」的权限白名单中。可用的工具: ${this.def.tools.join(', ')}。`
     }
 

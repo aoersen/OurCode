@@ -24,9 +24,9 @@ export interface ResumeTarget {
 }
 
 export interface WelcomeEnv {
-  /** "DeepSeek · deepseek-chat" — the composer chip. */
-  modelLabel: string
-  /** Short provider/group name only — the status line. */
+  /** Short provider/group name only — the status line (the composer chip uses
+   *  the live selection from useWelcomeModelPicker, which also carries the
+   *  picked model rather than the provider default). */
   modelName: string
   modelConfigured: boolean
   mcpCount: number | null
@@ -125,7 +125,6 @@ export function useWelcomeEnv(): WelcomeEnv {
   }, [rootPath])
 
   return {
-    modelLabel: model ? [model.name, model.defaultModel].filter(Boolean).join(' · ') : '',
     modelName: model?.name ?? '',
     modelConfigured: !!model,
     mcpCount,

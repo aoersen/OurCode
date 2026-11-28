@@ -1,20 +1,23 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useChatStore } from '@/stores/chatStore'
 import { useShallow } from 'zustand/react/shallow'
+import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
-import type { SubAgentProgress, TodoItem } from '@/types'
+import type { AgentTerminalRun, SubAgentProgress, TodoItem } from '@/types'
+import { listAgentRuns, onAgentRunsChanged, stopAgentRun } from '@/services/terminalRuns'
 import MSIcon from '@/components/Common/icons/MSIcon'
 
 /**
  * Agent 状态迷你面板 —— 对话面板左上角悬浮的极简纯净白小面板（V5 落地）。
  *
  * 收起态 = 一条白底胶囊（Agent · 绿点 · 3/4 · 箭头）；展开态 = 发丝线卡，
- * 三个区块：计划（plan 文档，可展开/收起）/ 任务（todo 清单）/ 子智能体
- * （每行右侧 > 展开该子 agent 的实时进度）。替代原 TodoPanel。
+ * 四个区块：计划（plan 文档，可展开/收起）/ 任务（todo 清单）/ 运行中的终端
+ * （助手起的后台进程，退出即移除）/ 子智能体（每行右侧 > 展开该子 agent 的
+ * 实时进度）。替代原 TodoPanel。
  *
- * 数据全部来自 chatStore（todos / planContent / subagentProgress），无新
- * 持久化字段。默认收起，Agent 运行中自动展开（只扩不缩，结束后保持手动
- * 状态 —— 与 SubAgentProgressBlock 的交互一致）。
+ * 计划 / 任务 / 子智能体数据来自 chatStore，终端列表来自主进程的 term:list，
+ * 无新增持久化字段。默认收起，Agent 运行中自动展开（只扩不缩，结束后保持
+ * 手动状态 —— 与 SubAgentProgressBlock 的交互一致）。
  */
 
 /** 状态图标 —— 仅运行中用 accent 强调，完成/待办保持中性（对齐 TodoPanel）。 */
@@ -71,6 +74,39 @@ function subagentStatusLabel(status: SubAgentProgress['status'], t: (k: any) => 
   }
 }
 
+/** 终端图标 —— Material 图标集里没有 terminal，内联一条（与终端面板同款）。 */
+function TerminalGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      width="1em"
+      height="1em"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <path d="M5 7l5 5-5 5" />
+      <path d="M13 17h6" />
+    </svg>
+  )
+}
+
+/** 已运行时长（最多两段，避免在窄面板里换行）：45s / 3m 20s / 1h 5m。 */
+function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+}
+
+/** 后台终端轮询间隔：进程自然退出不会向渲染层广播，只能靠拉 term:list 感知。 */
+const TERMINAL_POLL_MS = 2000
+
 export default function AgentStatusMiniPanel({ sessionId }: { sessionId: string }) {
   const session = useChatStore((s) => s.sessions.find((x) => x.id === sessionId))
   // 只订阅本会话的 subagent 进度。要点：selector 必须返回**稳定引用** ——
@@ -91,6 +127,66 @@ export default function AgentStatusMiniPanel({ sessionId }: { sessionId: string 
   }, [sessionSubagents])
   const isRunning = useChatStore((s) => s.runningSessionIds.includes(sessionId))
   const t = useI18n()
+
+  // ── 运行中的终端（助手用 run_command background=true 起的后台进程）──
+  // 进程由主进程持有：终端面板关掉后它们仍在跑，却没有任何入口能看见。
+  // 这里读 term:list 把 running 的会话挂在任务列表下方；退出即从列表移除。
+  const [terminalRuns, setTerminalRuns] = useState<AgentTerminalRun[]>([])
+  // 旧主进程（没有 startedAt）的兜底：记录第一次看到它的时间。
+  const seenAtRef = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => {
+    if (!window.electronAPI?.termList) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const seen = seenAtRef.current
+
+    const tick = async () => {
+      let runs: AgentTerminalRun[] = []
+      try {
+        runs = await listAgentRuns()
+      } catch {
+        /* 主进程不可用：当作没有后台终端 */
+      }
+      if (cancelled) return
+      const now = Date.now()
+      const running = runs.filter((run) => run.running)
+      for (const run of running) {
+        if (!seen.has(run.id)) seen.set(run.id, now)
+      }
+      for (const id of Array.from(seen.keys())) {
+        if (!running.some((run) => run.id === id)) seen.delete(id)
+      }
+      setTerminalRuns(running)
+      // 进程自然退出只改主进程里的状态，不会通知渲染层 —— 还有进程在跑就继续
+      // 轮询（退出后移除），全部退出则停掉；下一次启动由 onAgentRunsChanged 唤醒。
+      if (running.length > 0) {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => { void tick() }, TERMINAL_POLL_MS)
+      } else if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    void tick()
+    const unsubscribe = onAgentRunsChanged(() => { void tick() })
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+      unsubscribe()
+    }
+  }, [])
+
+  /** 点终端行 / 胶囊 → 打开终端面板；面板挂载后会从 term:list 补出各会话标签页。 */
+  const showTerminalPanel = () => {
+    useUIStore.setState({ isTerminalVisible: true })
+  }
+
+  const handleStopTerminal = (id: string) => {
+    // stopAgentRun 会广播变更、下一轮 tick 更新列表；失败通常表示进程已退出。
+    void stopAgentRun(id).catch(() => { /* 进程可能已经自己结束了 */ })
+  }
 
   const [collapsed, setCollapsed] = useState(true)
   // 计划文档默认展开（V5：展开态直接展示 plan 文档，点图标收起）
@@ -128,9 +224,11 @@ export default function AgentStatusMiniPanel({ sessionId }: { sessionId: string 
   const executing = isRunning || todos.some((x) => x.status === 'in_progress')
   // 当前正在执行的那一项 todo（胶囊直接显示它的内容）
   const activeTodo = todos.find((x) => x.status === 'in_progress')
+  // 有后台终端还在跑：即使没有任务，面板也要露出来（这是唯一的可见入口）
+  const terminalsRunning = terminalRuns.length > 0
 
-  // 三者全空 → 不渲染（对齐原 TodoPanel 行为）
-  if (!session || (total === 0 && !planContent && subagentEntries.length === 0)) return null
+  // 全空 → 不渲染（对齐原 TodoPanel 行为；有终端在跑时必须显示）
+  if (!session || (total === 0 && !planContent && subagentEntries.length === 0 && !terminalsRunning)) return null
 
   const subagents = subagentEntries.map(([id, p]) => ({ id, ...p }))
 
@@ -149,14 +247,24 @@ export default function AgentStatusMiniPanel({ sessionId }: { sessionId: string 
           <span className="text-[12px] font-medium text-nova-text-primary max-w-[180px] truncate leading-snug">
             {activeTodo.content}
           </span>
+        ) : executing ? (
+          <span className="text-[12px] font-medium text-nova-text-primary shrink-0">
+            {t('agent.miniPanelRunning')}
+          </span>
+        ) : terminalsRunning ? (
+          <span className="text-[12px] font-medium text-nova-text-primary shrink-0">
+            {t('agent.miniPanelTerminalsRunning', { n: terminalRuns.length })}
+          </span>
         ) : (
           <span className="text-[12px] font-medium text-nova-text-primary shrink-0">
-            {executing ? t('agent.miniPanelRunning') : t('agent.miniPanelTitle')}
+            {t('agent.miniPanelTitle')}
           </span>
         )}
-        {executing && (
+        {executing ? (
           <MSIcon name="progress_activity" className="text-[12px] leading-none text-nova-accent animate-spin-slow shrink-0" />
-        )}
+        ) : terminalsRunning ? (
+          <TerminalGlyph className="text-[12px] leading-none text-nova-accent shrink-0" />
+        ) : null}
         {total > 0 && (
           <>
             <span className="w-px h-3 bg-nova-border mx-0.5 shrink-0" aria-hidden />
@@ -168,7 +276,7 @@ export default function AgentStatusMiniPanel({ sessionId }: { sessionId: string 
     )
   }
 
-  /* ── 展开态：发丝线卡 + 三区块 ── */
+  /* ── 展开态：发丝线卡 + 四区块 ── */
   return (
     <div className="absolute left-6 top-4 z-10 w-[340px] bg-nova-surface border border-nova-border rounded-xl shadow-sm overflow-hidden">
       {/* 面板头一行：Agent 标题 + 绿点 + 3/4 + 收起成胶囊 */}
@@ -279,7 +387,54 @@ export default function AgentStatusMiniPanel({ sessionId }: { sessionId: string 
         </div>
       )}
 
-      {/* ③ 子智能体区 */}
+      {/* ③ 运行中的终端 —— 后台命令由主进程持有，终端面板关掉也还在跑；
+             这里给它们一个始终可见的位置，退出（running=false）即移除。 */}
+      {terminalsRunning && (
+        <div className="border-t border-nova-border/60 px-3 pt-2 pb-2.5">
+          <div className="flex items-center gap-1.5 mb-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-widest text-nova-text-muted shrink-0">
+              {t('agent.miniPanelTerminals')}
+            </span>
+            <span className="ml-auto font-mono text-[11px] text-nova-accent">{terminalRuns.length}</span>
+          </div>
+          <div className="flex flex-col gap-0.5 max-h-28 overflow-y-auto">
+            {terminalRuns.map((run) => {
+              const startedAt = run.startedAt ?? seenAtRef.current.get(run.id) ?? Date.now()
+              const command = run.command.split('\n')[0] || run.command
+              return (
+                <div
+                  key={run.id}
+                  className="group flex items-center gap-1.5 px-1 py-[3px] rounded-md hover:bg-nova-hover transition-colors"
+                >
+                  <MSIcon name="progress_activity" className="text-[13px] leading-none animate-spin-slow text-nova-accent shrink-0" />
+                  <button
+                    type="button"
+                    onClick={showTerminalPanel}
+                    className="min-w-0 flex-1 text-left cursor-pointer"
+                    title={`${run.command}\n${t('agent.miniPanelTerminalOpen')}`}
+                  >
+                    <span className="block truncate font-mono text-[11px] leading-snug text-nova-text-primary">{command}</span>
+                  </button>
+                  <span className="shrink-0 font-mono text-[10px] leading-none text-nova-text-muted">
+                    {formatElapsed(Date.now() - startedAt)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleStopTerminal(run.id)}
+                    className="w-4 h-4 flex items-center justify-center rounded-full text-nova-text-muted hover:text-error transition-colors cursor-pointer shrink-0"
+                    title={t('agent.miniPanelTerminalStop')}
+                    aria-label={`${t('agent.miniPanelTerminalStop')}: ${command}`}
+                  >
+                    <MSIcon name="stop_circle" className="text-[14px] leading-none" />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ④ 子智能体区 */}
       {subagents.length > 0 && (
         <div className="border-t border-nova-border/60 px-3 pt-2 pb-2.5">
           <div className="flex items-center gap-1.5 mb-1.5">

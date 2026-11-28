@@ -18,7 +18,7 @@ import {
   composeNoLimitsPrompt,
   type NoLimitsSessionKind,
 } from '@/services/noLimits/policy'
-import { refreshBudgetLimit, projectBudgetExceeded, getProjectBudgetUsage, resetProjectBudget } from '@/services/targetMode/budget'
+import { refreshBudgetLimit, projectBudgetExceeded, getProjectBudgetUsage, resetProjectBudget, computeWorkerDispatchCap } from '@/services/targetMode/budget'
 import { ensureInitialized, resetTargetModeState, readStatus, readStatusText, parseStatus, TargetModeStatus } from '@/services/targetMode/targetModeService'
 import {
   WORKER_ROSTER,
@@ -330,6 +330,14 @@ export function stopGitBranchPolling(): void {
  *  that belongs to it). */
 export function getCurrentProjectPath(): string | null {
   return useChatStore.getState().getActiveSession()?.projectPath ?? null
+}
+
+/** 新会话/员工会话的初始模型：该组最后选过的模型 → 该组默认模型。
+ *  为空时请求层会回退到 configGroup.defaultModel（见 runAgentLoop），但提前
+ *  填好可以让侧栏/看板显示的模型与实际请求一致。 */
+function initialModelForGroup(configGroupId: string): string {
+  const group = useConfigStore.getState().configGroups.find((g) => g.id === configGroupId)
+  return getLastModelForGroup(configGroupId) || group?.defaultModel || ''
 }
 
 function getWorkspaceRoot(): string {
@@ -949,6 +957,39 @@ function reindexMessages(messages: ChatMessage[]): ChatMessage[] {
   return messages.map((m, i) => ({ ...m, sortOrder: i }))
 }
 
+/**
+ * A failed request stores a normal assistant message carrying `error` — the
+ * ErrorCard renders from that flag. The flag is UI state, not conversation
+ * content: once a LATER attempt succeeds, the old card must not keep sitting in
+ * the transcript, and the placeholder text must not be replayed to the
+ * provider as if the model had said it.
+ *
+ * Placeholder-only messages (nothing real streamed — content is empty or just
+ * the friendly error text) are dropped. A message that actually streamed
+ * partial output keeps that output as a normal assistant turn (clearing the
+ * error mark also removes the card).
+ */
+export function isSupersededErrorPlaceholder(m: ChatMessage): boolean {
+  if (!m.error) return false
+  const content = m.content?.trim() ?? ''
+  return !content || content === (m.error.message?.trim() ?? '')
+}
+
+export function pruneSupersededErrors(messages: ChatMessage[]): ChatMessage[] {
+  if (!messages.some((m) => m.error)) return messages
+  const kept: ChatMessage[] = []
+  for (const m of messages) {
+    if (!m.error) {
+      kept.push(m)
+      continue
+    }
+    if (isSupersededErrorPlaceholder(m)) continue
+    const { error: _cleared, ...rest } = m
+    kept.push(rest)
+  }
+  return reindexMessages(kept)
+}
+
 /** 会话的「用户最近活动」时间：优先最近一次用户发消息的时间；旧数据没有该
  *  字段时回退到 updatedAt（保持兼容，行为与之前一致）。会话列表（左侧项目
  *  列表 / 历史侧栏）一律用此值排序与显示，避免 agent 运行期间 updatedAt 被
@@ -1189,7 +1230,9 @@ export interface ChatState {
   // 完成后主动回报。ensureWorkers 幂等补齐项目的最低编制；addWorker/removeWorker
   // 支持研发/测试动态增员（各保留最少 1 名——调用方保证）。
   createWorkerSession: (configGroupId: string, projectPath: string, role: string, slot: number, title: string) => string
-  ensureWorkers: (projectPath: string) => void
+  /** 幂等补齐编制。`configGroupId` 传当前总监会话的配置组：员工必须与总监用同一
+   *  组，否则会拿着旧组（已耗尽/没权限）的 Key 去请求，表现为 401/403。 */
+  ensureWorkers: (projectPath: string, configGroupId?: string) => void
   /** 动态增员：返回新会话，或说明失败原因（满员 / 还没配置模型）。 */
   addWorker: (projectPath: string, role: WorkerKind) => AddWorkerResult
   removeWorker: (sessionId: string) => void
@@ -1574,6 +1617,53 @@ export function compactToolCallArgs(
     })
     return changed ? { ...m, toolCalls } : m
   })
+}
+
+/**
+ * Stored-shape twin of `compactToolCallArgs` (session messages keep tool calls
+ * as {id, name, arguments(object)}; the request path converts them to the wire
+ * shape). Estimates that are supposed to describe the REQUEST must drop the
+ * same already-consumed file bodies — otherwise the context panel counts huge
+ * write/edit payloads the provider never receives and ends up showing a
+ * "对话历史" far larger than the real request (history > used).
+ */
+export function compactStoredToolCallArgs(
+  messages: Array<{ role: string; content: string; toolCalls?: unknown[] }>,
+  keepRecentRounds = MAX_UNCOMPACTED_TOOL_ROUNDS,
+): Array<{ role: string; content: string; toolCalls?: unknown[] }> {
+  const rounds: number[] = []
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i].role === 'assistant' && messages[i].toolCalls?.length) rounds.push(i)
+  }
+  const cutoff = rounds.length - keepRecentRounds
+  if (cutoff <= 0) return messages
+  const old = new Set(rounds.slice(0, cutoff))
+  return messages.map((m, i) => {
+    if (!old.has(i) || !m.toolCalls?.length) return m
+    const toolCalls = m.toolCalls.map((raw) => {
+      if (!raw || typeof raw !== 'object') return raw
+      const tc = raw as { name?: unknown; arguments?: unknown }
+      if (typeof tc.name !== 'string' || !ARG_COMPACT_TOOLS.has(tc.name)) return raw
+      const args = tc.arguments
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return raw
+      return { ...tc, arguments: compactToolCallArgsOf(tc.name, args as Record<string, unknown>) }
+    })
+    return { ...m, toolCalls }
+  })
+}
+
+/**
+ * History size as the NEXT request will see it: old oversized tool results are
+ * compacted inside `estimateSessionHistoryTokens`, and old write/edit bodies
+ * here — the same two passes the request builder runs (compactToolResults +
+ * compactToolCallArgs), so the displayed breakdown matches what is actually
+ * sent instead of the raw stored transcript.
+ */
+export function estimateRequestViewHistoryTokens(
+  messages: Array<{ role: string; content: string; toolCalls?: unknown[] }>,
+  opts: ToolResultCompactOptions = DEFAULT_TOOL_RESULT_COMPACT,
+): number {
+  return estimateSessionHistoryTokens(compactStoredToolCallArgs(messages), opts)
 }
 
 /**
@@ -3059,7 +3149,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       id,
       title,
       configGroupId,
-      model: getLastModelForGroup(configGroupId),
+      model: initialModelForGroup(configGroupId),
       modelParams: DEFAULT_MODEL_PARAMS,
       messages: [],
       createdAt: Date.now(),
@@ -3081,20 +3171,31 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     return id
   },
 
-  /** 幂等补齐项目的最低编制（固定：需求分析师/UI 研发 + 各 1 名研发与测试）。 */
-  ensureWorkers: (projectPath) => {
+  /** 幂等补齐项目的最低编制（固定：需求分析师/UI 研发 + 各 1 名研发与测试）。
+   *  已有员工会被重新绑定到总监当前的配置组：员工会话是幂等复用的，若只在
+   *  创建时绑定，用户在切换模型/配置组后新任务会继续用旧组（旧组余额耗尽或
+   *  Key 失效时表现为「无效的 API Key」）。运行中的员工不改，避免中途换 Key。 */
+  ensureWorkers: (projectPath, configGroupId) => {
     if (!projectPath) return
+    const targetGroupId = configGroupId || useConfigStore.getState().activeConfigGroupId
+    if (!targetGroupId) return
+    const model = initialModelForGroup(targetGroupId)
     const bySlot = new Map(
       get()
         .sessions.filter((s) => s.workerRole && s.projectPath === projectPath)
         .map((s) => [s.workerSlot, s]),
     )
-    const configGroupId = useConfigStore.getState().activeConfigGroupId
-    if (!configGroupId) return
     for (const def of WORKER_ROSTER) {
       if (!bySlot.has(def.slot)) {
-        get().createWorkerSession(configGroupId, projectPath, def.role, def.slot, def.title)
+        get().createWorkerSession(targetGroupId, projectPath, def.role, def.slot, def.title)
       }
+    }
+    // 动态增员的员工（研发 5/6、测试 8）不在固定编制里，同样要对齐。
+    for (const worker of get().sessions) {
+      if (!worker.workerRole || worker.projectPath !== projectPath) continue
+      if (worker.configGroupId === targetGroupId) continue
+      if (get().runningSessionIds.includes(worker.id)) continue
+      get().updateSessionModel(worker.id, model || worker.model, targetGroupId)
     }
   },
 
@@ -3106,7 +3207,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       .filter((n): n is number => typeof n === 'number')
     const slot = pickFreeSlot(role, occupied)
     if (slot == null) return { ok: false, reason: 'full' }
-    const configGroupId = useConfigStore.getState().activeConfigGroupId
+    // 新员工跟随该项目的总监配置组（而不是全局活动组），与 ensureWorkers 一致。
+    const director = get().sessions.find(
+      (s) => s.targetMode === true && !s.workerRole && s.projectPath === projectPath,
+    )
+    const configGroupId = director?.configGroupId || useConfigStore.getState().activeConfigGroupId
     if (!configGroupId) return { ok: false, reason: 'no-model' }
     const title = titleForSlot(slot)
     const id = get().createWorkerSession(configGroupId, projectPath, roleForSlot(slot), slot, title)
@@ -4089,12 +4194,15 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
 /** 员工历史超过这个估算值才做派发交接；小任务保持原样，避免无谓的信息损失。 */
 export const WORKER_HANDOFF_THRESHOLD_TOKENS = 8_000
-/** 单次派发的 token 安全上限。正常派发远低于此值；超过说明任务失控/没有收敛，
- *  停下让总监拆分重派，比继续烧到项目总预算更划算。 */
-export const WORKER_DISPATCH_TOKEN_CAP = 400_000
-
-export function workerDispatchCapReached(role: string | undefined, tokens: number): boolean {
-  return !!role && tokens >= WORKER_DISPATCH_TOKEN_CAP
+/** 单次派发的 token 上限与用户设置的项目预算同步（见 budget.ts 的
+ *  computeWorkerDispatchCap）：项目无上限时 cap 为 null（不限制）；用户设了
+ *  上限时 cap = min(项目上限, 剩余预算)，预算耗尽为 0。 */
+export function workerDispatchCapReached(
+  role: string | undefined,
+  tokens: number,
+  cap: number,
+): boolean {
+  return !!role && tokens >= cap
 }
 const HANDOFF_MAX_FILES = 30
 const HANDOFF_REPORT_CHARS = 1_500
@@ -4350,8 +4458,9 @@ async function runAgentLoop(
       return
     }
     // M4：公司开工前补齐项目的最低编制（固定 需求分析师/UI 研发 + 各 1 名
-    // 研发与测试）。员工会话幂等复用，不随任务重建。
-    chatStore.ensureWorkers(session.projectPath)
+    // 研发与测试）。员工会话幂等复用；复用前先对齐本任务总监的配置组，
+    // 否则旧员工会继续拿旧组（余额耗尽/Key 失效）去请求。
+    chatStore.ensureWorkers(session.projectPath, session.configGroupId)
   }
 
   // Agent mode operates on the workspace, so a *currently selected* project
@@ -4471,6 +4580,9 @@ async function runAgentLoop(
   let haltedByLoopGuard = false
   let exhaustedIterations = false
   let workerBudgetHit = false
+  // 本轮是否以错误收尾（catch 的失败分支置位）。finally 用它决定能否清掉
+  // 更早失败留下的错误卡——本轮自己刚写的那张不能被误清。
+  let runErrored = false
 
   // 目标模式监管 guard（见 TARGET_MODE_SUPERVISOR_DENIED 注释）：工具清单里
   // 已隐藏禁用工具，这里兜底拦截幻觉调用，并给 write/create/delete 加
@@ -4563,6 +4675,26 @@ async function runAgentLoop(
       mcpGrantWarningText = buildMcpGrantWarning(missingServers)
     }
   }
+  // 公司预算 / 员工单次派发上限：每次派发开始时读取一次，供提示词和主循环共用。
+  // budget.md 未设置上限（0）时两者都无上限；用户手动设置后，员工单次上限
+  // 同步为该上限（且不超过当前剩余预算）。放在标记 running 之后，避免在同步
+  // 校验区插入 await 造成双发竞态。
+  let companyBudget: { used: number; limit: number } | null = null
+  let workerDispatchCap: number | null = null
+  if (targetMode || session.workerRole) {
+    const budgetProject = workspacePath || session.projectPath || ''
+    if (budgetProject) {
+      await refreshBudgetLimit(sessionId, budgetProject)
+      companyBudget = getProjectBudgetUsage(budgetProject)
+      if (session.workerRole) {
+        workerDispatchCap = computeWorkerDispatchCap(
+          companyBudget.limit,
+          companyBudget.limit - companyBudget.used,
+        )
+      }
+    }
+  }
+
   // Split the prompt into a byte-stable prefix + per-turn dynamic context so
   // provider prefix caches (OpenAI / DeepSeek / Anthropic) keep hitting across
   // turns instead of re-billing the whole history every time.
@@ -4640,11 +4772,35 @@ async function runAgentLoop(
           dynamicContext += `\n\n<target_mode_status>\n${statusMd}\n</target_mode_status>`
         }
       }
+      // 实时预算注入：用户刚在看板改过上限时，总监下一轮派发就能看到新值，
+      // 不会继续按旧预算/旧上限写任务信封。
+      if (companyBudget) {
+        const { used, limit } = companyBudget
+        const unlimited = limit <= 0
+        const employeeCap = unlimited
+          ? null
+          : computeWorkerDispatchCap(limit, limit - used)
+        dynamicContext += `\n\n<company_budget>\n` +
+          `项目预算上限：${unlimited ? '无上限' : limit.toLocaleString()}\n` +
+          `当前累计消耗：${used.toLocaleString()}\n` +
+          `剩余预算：${unlimited ? '无上限' : Math.max(0, limit - used).toLocaleString()}\n` +
+          `员工单次派发上限：${employeeCap === null ? '无上限' : employeeCap.toLocaleString()}（与项目预算同步；系统每次派发前重算）\n` +
+          `预算由用户在公司看板设置，budget.md 只读。派发时以此块为准，不要把旧预算数字写进任务信封；不要给员工设置时间上限。\n` +
+          `</company_budget>`
+      }
     } else {
       const planningPhase = !company && !noLimitsLayers().permissions &&
         (session.projectEditMode || DEFAULT_PROJECT_EDIT_MODE) === 'plan' && !opts?.planApproved
       stableSystemPrompt += planningPhase ? PLAN_MODE_INSTRUCTION : AGENT_MODE_INSTRUCTION
     }
+  }
+  // 员工侧同步：本次派发的 token 上限与“不设时间上限”规则直接写进动态上下文，
+  // 避免员工按旧信封/自己的猜测提前收工。
+  if (session.workerRole) {
+    dynamicContext += `\n\n<worker_budget>\n` +
+      `本次派发 token 上限：${workerDispatchCap === null ? '无上限' : workerDispatchCap.toLocaleString()}\n` +
+      `任务没有时间上限：不要因耗时自行中断；按 acceptance 做到完成，只有用户/总监明确要求停止、预算触顶或确实阻塞时才结束。\n` +
+      `</worker_budget>`
   }
   if (opts?.extraSystemText) {
     stableSystemPrompt += '\n\n' + opts.extraSystemText
@@ -4704,13 +4860,20 @@ async function runAgentLoop(
   let messages: RequestMessage[] = [
     { role: 'system', content: stableSystemPrompt },
     ...(summarized > 0 ? [{ role: 'system' as const, content: buildSummaryBlock(session.summary!) }] : []),
-    ...session.messages.slice(summarized).map((m) => ({
-      role: m.role as 'system' | 'user' | 'assistant' | 'tool',
-      content: m.content,
-      toolCalls: toRawToolCalls(m.toolCalls),
-      toolCallId: m.toolCallId,
-      images: visionCapable ? toRequestImages(m.attachments) : undefined,
-    })),
+    ...session.messages
+      .slice(summarized)
+      // Failed attempts are UI placeholders, not model output — replaying one
+      // would feed the model its own friendly error text as an assistant turn
+      // on every retry/continue. Drop them from the request view (the stored
+      // messages keep them until a later success prunes them for good).
+      .filter((m) => !m.error)
+      .map((m) => ({
+        role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+        content: m.content,
+        toolCalls: toRawToolCalls(m.toolCalls),
+        toolCallId: m.toolCallId,
+        images: visionCapable ? toRequestImages(m.attachments) : undefined,
+      })),
   ]
 
   // Merge the per-turn dynamic context (memories / retrieved files / editor
@@ -5235,16 +5398,23 @@ async function runAgentLoop(
   let roundsSinceTodoUpdate = 0
   let todoNudgePending = ''
 
+  // 员工单次派发上限已在构建提示词前算好（workerDispatchCap）：
+  // 项目无上限时为 null（不限制）；用户设了上限时等于该上限（剩余预算封顶）。
   while (iterationsLeft-- > 0) {
       if (abortController.signal.aborted) break
       // Per-dispatch safety net for role workers: stop at a round boundary and
       // let the finally's auto-report tell the director to split the task,
       // instead of burning the whole project budget on one runaway dispatch.
-      if (!workerBudgetHit && workerDispatchCapReached(session.workerRole, runTokensIn + runTokensOut)) {
+      // The cap is recomputed at every dispatch from the live project budget.
+      if (
+        !workerBudgetHit &&
+        workerDispatchCap !== null &&
+        workerDispatchCapReached(session.workerRole, runTokensIn + runTokensOut, workerDispatchCap)
+      ) {
         workerBudgetHit = true
         chatStore.addMessage(sessionId, {
           role: 'assistant',
-          content: `[本员工单次派发已达 token 上限（${WORKER_DISPATCH_TOKEN_CAP.toLocaleString()}），已停止并回报总监。请由总监拆分任务或确认后再继续。]`,
+          content: `[本员工单次派发已达 token 上限（${workerDispatchCap.toLocaleString()}，按项目预算实时计算），已停止并回报总监。请由总监拆分任务或确认后再继续。]`,
         })
         break
       }
@@ -6291,6 +6461,7 @@ async function runAgentLoop(
         })
       }
     } else {
+      runErrored = true
       // Structured, user-friendly error card instead of dumping the raw
       // upstream error (which may be a JSON body) into the chat as text.
       // Redact with the request's own secrets — a provider error body may echo
@@ -6398,8 +6569,13 @@ async function runAgentLoop(
               : exhaustedIterations || workerBudgetHit
                 ? '部分完成'
                 : '完成'
+          // `error` 是 ChatError 对象，直接插值会变成 "[object Object]"。
+          // 取本地化文案（拿不到再退回原始 detail），让总监看到可读的失败原因。
+          const errorText = lastAssistant?.error
+            ? String(lastAssistant.error.message || lastAssistant.error.detail || '未知错误')
+            : ''
           const body =
-            (lastAssistant?.error ? `错误：${lastAssistant.error}\n` : '') +
+            (errorText ? `错误：${errorText}\n` : '') +
             (lastAssistant?.content?.trim() || '（无文字汇报）')
           void st.receiveInboundMessage(session.title, director.id, `状态: ${status}\n${body}`)
         }
@@ -6441,6 +6617,36 @@ async function runAgentLoop(
     // conversation's parked prompt may now take the freed slot.
     useChatStore.getState().withdrawDecisions(sessionId)
     useChatStore.getState().rebalanceDecisions()
+    // A completed turn supersedes earlier failed attempts. Drop their error
+    // placeholders (and therefore their red cards) so fixing the API key and
+    // continuing does not leave the old "API 请求失败" card in the scrollback.
+    // Only a SUCCESS clears them: the card this run just wrote (runErrored)
+    // must stay until a later attempt succeeds. An aborted/guard-stopped run is
+    // not a success either — leave the old card where the user last saw it.
+    if (!runErrored && !abortController.signal.aborted && !haltedByLoopGuard) {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((sess) => {
+          if (sess.id !== sessionId) return sess
+          const messages = pruneSupersededErrors(sess.messages)
+          if (messages === sess.messages) return sess
+          // Summary boundary counts leading messages replaced by the summary —
+          // dropping placeholders before it shifts the boundary, otherwise one
+          // verbatim message would silently disappear from the next request.
+          const boundary = sess.summaryMessageCount ?? 0
+          const removedBeforeBoundary = boundary > 0
+            ? sess.messages.slice(0, boundary).filter(isSupersededErrorPlaceholder).length
+            : 0
+          return {
+            ...sess,
+            messages,
+            summaryMessageCount: boundary > 0
+              ? Math.min(boundary - removedBeforeBoundary, messages.length)
+              : sess.summaryMessageCount,
+            updatedAt: Date.now(),
+          }
+        }),
+      }))
+    }
     chatStore.saveSession(sessionId)
 
     // Persist this run's token/timing events into the usage dashboard

@@ -1,0 +1,114 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+
+// Actions persist through window.electronAPI; the fetchModels side effect is
+// stubbed per-test so no network happens on the auto hand-off.
+const mockApi = {
+  getConfigGroups: vi.fn(async () => [] as any[]),
+  saveConfigGroup: vi.fn(async (g: any) => ({ ...g, id: g.id ?? 'generated' })),
+  deleteConfigGroup: vi.fn(async () => {}),
+  resolveEnvVar: vi.fn(async () => ''),
+}
+vi.stubGlobal('window', { electronAPI: mockApi })
+
+import { isConfigGroupEnabled, useConfigStore } from '@/stores/configStore'
+import type { ApiConfigGroup } from '@/types'
+
+function makeGroup(id: string, enabled?: boolean): ApiConfigGroup {
+  return {
+    id,
+    name: `配置 ${id}`,
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    systemPrompt: '',
+    defaultModel: `${id}-model`,
+    provider: 'custom',
+    customHeaders: {},
+    enabled,
+    createdAt: 0,
+    updatedAt: 0,
+  }
+}
+
+/** Functioning in-memory localStorage (the global stub in vitest.setup is a no-op). */
+function memoryStorage() {
+  const map = new Map<string, string>()
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, String(value)) },
+    removeItem: (key: string) => { map.delete(key) },
+    clear: () => { map.clear() },
+    key: () => null,
+    length: 0,
+  }
+}
+
+const fetchModels = vi.fn(async () => {})
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', memoryStorage())
+  mockApi.getConfigGroups.mockReset()
+  mockApi.getConfigGroups.mockResolvedValue([])
+  mockApi.saveConfigGroup.mockClear()
+  fetchModels.mockClear()
+  useConfigStore.setState({
+    configGroups: [makeGroup('a', true), makeGroup('b', false), makeGroup('c', true)],
+    activeConfigGroupId: 'a',
+    models: [],
+    modelsCache: {},
+    fetchModels,
+  })
+})
+
+describe('API 配置总开关', () => {
+  it('缺省字段视为启用，仅显式 false 表示停用', () => {
+    expect(isConfigGroupEnabled(makeGroup('x'))).toBe(true)
+    expect(isConfigGroupEnabled(makeGroup('x', true))).toBe(true)
+    expect(isConfigGroupEnabled(makeGroup('x', false))).toBe(false)
+    expect(isConfigGroupEnabled(undefined)).toBe(false)
+  })
+
+  it('停用当前使用中的配置：自动切到下一个启用中的配置并保存开关', async () => {
+    await useConfigStore.getState().setConfigGroupEnabled('a', false)
+
+    const state = useConfigStore.getState()
+    expect(mockApi.saveConfigGroup).toHaveBeenCalledWith(expect.objectContaining({ id: 'a', enabled: false }))
+    expect(state.activeConfigGroupId).toBe('c')
+    expect(state.configGroups.find((g) => g.id === 'a')?.enabled).toBe(false)
+    // The new active group's model list is (re)loaded so the pickers agree.
+    expect(fetchModels).toHaveBeenCalledWith('c')
+  })
+
+  it('全部配置停用后活动组置空', async () => {
+    useConfigStore.setState({ configGroups: [makeGroup('a', true)] })
+    await useConfigStore.getState().setConfigGroupEnabled('a', false)
+    expect(useConfigStore.getState().activeConfigGroupId).toBeNull()
+  })
+
+  it('停用中的配置不能被设为活动组', () => {
+    useConfigStore.getState().setActiveConfigGroup('b')
+    expect(useConfigStore.getState().activeConfigGroupId).toBe('a')
+    expect(fetchModels).not.toHaveBeenCalled()
+  })
+
+  it('重新启用唯一的配置时自动接管活动组', async () => {
+    useConfigStore.setState({
+      configGroups: [makeGroup('a', false)],
+      activeConfigGroupId: null,
+    })
+    await useConfigStore.getState().setConfigGroupEnabled('a', true)
+    expect(useConfigStore.getState().activeConfigGroupId).toBe('a')
+    expect(fetchModels).toHaveBeenCalledWith('a')
+  })
+
+  it('启动加载时跳过已停用的上次使用配置', async () => {
+    const storage = memoryStorage()
+    storage.setItem('lastActiveConfigGroupId', 'b')
+    vi.stubGlobal('localStorage', storage)
+    mockApi.getConfigGroups.mockResolvedValue([makeGroup('a', true), makeGroup('b', false)])
+    useConfigStore.setState({ configGroups: [], activeConfigGroupId: null, fetchModels })
+
+    await useConfigStore.getState().loadConfigGroups()
+
+    expect(useConfigStore.getState().activeConfigGroupId).toBe('a')
+  })
+})

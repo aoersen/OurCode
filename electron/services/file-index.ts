@@ -30,6 +30,9 @@ const BURST_THRESHOLD = 20
 const BURST_WINDOW_MS = 1000
 /** 风暴重建去抖窗口 */
 const REBUILD_DEBOUNCE_MS = 400
+/** 两次全量重建的最小间隔：解包/构建会持续几十秒不断产生新文件，
+ *  400ms 一次的全树扫描会把主进程 CPU 占满、拖住所有 IPC。 */
+const MIN_REBUILD_INTERVAL_MS = 3000
 /** 同时保留的索引根数量上限（LRU 淘汰，防长会话里切项目把内存撑爆） */
 const MAX_ROOTS = 8
 /** 内容搜索每扫描多少个文件就 yield 一次事件循环，避免长搜索阻塞主进程 IPC */
@@ -75,6 +78,11 @@ interface RootIndex {
   burstCount: number
   burstSince: number
   lastUsed: number
+  /** When the last full rebuild finished (ms epoch) — used to rate-limit the
+   *  rebuild storms caused by an unzip/build creating tens of thousands of files. */
+  lastBuildAt: number
+  /** One rebuild is already chained behind the in-flight scan. */
+  rebuildQueued: boolean
 }
 
 export class FileIndexService {
@@ -125,6 +133,8 @@ export class FileIndexService {
       burstCount: 0,
       burstSince: 0,
       lastUsed: 0,
+      lastBuildAt: 0,
+      rebuildQueued: false,
     }
     this.indexes.set(k, idx)
     return idx
@@ -166,6 +176,7 @@ export class FileIndexService {
     idx.contentReady = !limited
     idx.limited = limited
     idx.lastUsed = Date.now()
+    idx.lastBuildAt = Date.now()
   }
 
   /** 递归遍历收集文件清单；onFile 按需读内容。entry.path 以 dir 为前缀，
@@ -364,13 +375,31 @@ export class FileIndexService {
   }
 
   private scheduleRebuild(idx: RootIndex): void {
-    if (idx.rebuildTimer) clearTimeout(idx.rebuildTimer)
+    // Coalesce: a burst arriving while a rebuild is already queued must not
+    // keep sliding the timer forward.
+    if (idx.rebuildTimer) return
+    // A scan from the warm-up (or a previous rebuild) is still running. Queue
+    // exactly one rebuild after it instead of scanning the same tree twice
+    // concurrently — an unzip storm used to stack several full walks.
+    if (idx.building) {
+      if (idx.rebuildQueued) return
+      idx.rebuildQueued = true
+      const current = idx.building
+      void current.finally(() => {
+        idx.rebuildQueued = false
+        if (this.indexes.get(this.key(idx.root)) !== idx) return
+        this.scheduleRebuild(idx)
+      })
+      return
+    }
+    const waitForCooldown = idx.lastBuildAt + MIN_REBUILD_INTERVAL_MS - Date.now()
+    const delay = Math.max(REBUILD_DEBOUNCE_MS, waitForCooldown)
     idx.rebuildTimer = setTimeout(() => {
       idx.rebuildTimer = null
       idx.listReady = false
       idx.contentReady = false
       idx.building = this.build(idx).finally(() => { idx.building = null })
-    }, REBUILD_DEBOUNCE_MS)
+    }, delay)
   }
 
   /** 释放不用的根索引（LRU），防止长时间切项目后内存膨胀 */

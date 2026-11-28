@@ -46,19 +46,47 @@ const modelParams = {
 useConfigStore.setState({
   configGroups: state === 'firstrun'
     ? []
-    : [{
-        id: 'cfg-1',
-        name: 'DeepSeek',
-        baseUrl: 'https://api.deepseek.com/v1',
-        apiKey: 'sk-preview',
-        systemPrompt: '',
-        defaultModel: 'deepseek-chat',
-        provider: 'deepseek',
-        customHeaders: {},
-        createdAt: 0,
-        updatedAt: 0,
-      }],
+    : [
+        {
+          id: 'cfg-1',
+          name: '72中转',
+          baseUrl: 'https://api.72hub.example/v1',
+          apiKey: 'sk-preview',
+          systemPrompt: '',
+          defaultModel: 'deepseek-flash',
+          provider: 'openai',
+          color: '#4f46e5',
+          customHeaders: {},
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        {
+          id: 'cfg-2',
+          name: 'DeepSeek',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: 'sk-preview-2',
+          systemPrompt: '',
+          defaultModel: 'deepseek-chat',
+          provider: 'deepseek',
+          color: '#10a37f',
+          customHeaders: {},
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      ],
   activeConfigGroupId: state === 'firstrun' ? null : 'cfg-1',
+  // Seeded so the picker renders its list without a live model-list request.
+  models: state === 'firstrun'
+    ? []
+    : [
+        { id: 'deepseek-flash', name: 'deepseek-flash', isFree: true, isFavorite: true, contextWindow: 131072, functionCall: true },
+        { id: 'deepseek-reasoner', name: 'deepseek-reasoner', isFree: false, isFavorite: false, contextWindow: 65536, functionCall: true },
+        { id: 'claude-sonnet-4-5', name: 'claude-sonnet-4-5', isFree: false, isFavorite: false, contextWindow: 200000, vision: true, functionCall: true },
+        { id: 'gemini-2.5-pro', name: 'gemini-2.5-pro', isFree: false, isFavorite: true, contextWindow: 1048576, vision: true, functionCall: true },
+        { id: 'gpt-4.1-mini', name: 'gpt-4.1-mini', isFree: false, isFavorite: false, contextWindow: 1047576, vision: true, functionCall: true },
+        { id: 'qwen3-coder-480b', name: 'qwen3-coder-480b', isFree: true, isFavorite: false, contextWindow: 262144, functionCall: true },
+        { id: 'kimi-k2', name: 'kimi-k2', isFree: false, isFavorite: false, contextWindow: 131072, functionCall: true },
+      ],
 })
 
 useUIStore.setState({
@@ -73,7 +101,7 @@ useChatStore.setState({
         id: 'sess-1',
         title: '重构认证中间件与 Cookie 签名',
         configGroupId: 'cfg-1',
-        model: 'deepseek-chat',
+        model: 'deepseek-flash',
         modelParams,
         messages: [{ id: 'm1' } as never],
         createdAt: Date.now() - 3_600_000,

@@ -39,15 +39,44 @@ describe('targetMode budget fuse', () => {
     expect(budget.getBudgetUsage('s1').limit).toBe(1000)
   })
 
-  it('falls back to the default limit when budget.md is unreadable', async () => {
+  it('defaults to unlimited when budget.md is missing or unreadable', async () => {
     mockReadFile.mockImplementationOnce(async () => { throw new Error('no file') })
     const budget: Budget = await import('@/services/targetMode/budget')
     budget.installBudgetFuse()
     fire({ s1: { tokens: 50, projectPath: 'C:/w' } })
     await new Promise((r) => setTimeout(r, 0))
-    // 50 << 2M default → not exceeded
+    // 0 = 无上限：即使消耗很大也不触顶
+    expect(budget.DEFAULT_PROJECT_BUDGET_LIMIT).toBe(0)
     expect(budget.budgetExceeded('s1')).toBe(false)
-    expect(budget.getBudgetUsage('s1').limit).toBe(2_000_000)
+    expect(budget.getBudgetUsage('s1').limit).toBe(0)
+    fire({ s1: { tokens: 10_000_000_000, projectPath: 'C:/w' } })
+    expect(budget.budgetExceeded('s1')).toBe(false)
+  })
+
+  it('syncs the worker dispatch cap to the user-set project budget', async () => {
+    const budget: Budget = await import('@/services/targetMode/budget')
+
+    // 无上限 → 员工也不设上限
+    expect(budget.computeWorkerDispatchCap(0, 0)).toBeNull()
+    // 用户设置 50B：员工单次上限同步为 50B（不超过剩余预算）
+    expect(budget.computeWorkerDispatchCap(50_000_000_000, 49_979_700_000)).toBe(49_979_700_000)
+    expect(budget.computeWorkerDispatchCap(50_000_000_000, 50_000_000_000)).toBe(50_000_000_000)
+    // 剩余预算不足时按剩余封顶；耗尽 → 0（首轮请求前停止）
+    expect(budget.computeWorkerDispatchCap(30_000_000, 500_000)).toBe(500_000)
+    expect(budget.computeWorkerDispatchCap(30_000_000, 0)).toBe(0)
+    // 用户改上限后，下一次派发按新值重算
+    expect(budget.computeWorkerDispatchCap(60_000_000, 60_000_000)).toBe(60_000_000)
+  })
+
+  it('parses explicit unlimited keywords and numeric limits', async () => {
+    const budget: Budget = await import('@/services/targetMode/budget')
+    expect(budget.parseBudgetLimitInput('0')).toBe(0)
+    expect(budget.parseBudgetLimitInput('无上限')).toBe(0)
+    expect(budget.parseBudgetLimitInput('不限制')).toBe(0)
+    expect(budget.parseBudgetLimitInput('unlimited')).toBe(0)
+    expect(budget.parseBudgetLimitInput('30m')).toBe(30_000_000)
+    expect(budget.parseBudgetLimitInput('50000M')).toBe(50_000_000_000)
+    expect(budget.parseBudgetLimitInput('abc')).toBeNull()
   })
 
   it('ignores events with no payload and sessions never tracked', async () => {

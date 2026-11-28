@@ -211,6 +211,12 @@ export const DEFAULT_PREFERENCES = {
   /** Agent 工具调用轮数上限；0 = 无限（默认）。主流工具不设常态上限，
    *  只在用户主动配置时才加一个防死循环的安全阀。 */
   agentMaxIterations: 0,
+  /** read_url 本地抓取的 SSRF 拦截总开关。默认关闭：本机代理（TUN/fake-IP）、
+   *  内网知识库、内网中转站开箱可用。开启后只拦截白名单之外的私有/本地地址。 */
+  webFetchBlockEnabled: false,
+  /** 内网地址白名单：每行一个域名 / IP / CIDR（支持 *.example.com 通配、
+   *  .example.com 后缀、198.18.0.0/15 网段），命中后跳过拦截与 DNS 校验。 */
+  webFetchAllowedHosts: [] as string[],
   /** 提问自动继续（ZCode 风格）：Agent 提问默认 5 分钟倒计时，超时未回答
    *  自动继续；悬停/交互永久暂停。权限审批与计划审批永远等待。 */
   questionAutoContinue: true,

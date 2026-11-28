@@ -35,9 +35,10 @@ const mockApi = {
 }
 vi.stubGlobal('window', { electronAPI: mockApi })
 
-import { useChatStore, reconcileInterruptedRuns, stopGitBranchPolling, trimHistoryForContext, compactToolResults, compactToolCallArgs, buildWorkerHandoff, workerDispatchCapReached, WORKER_DISPATCH_TOKEN_CAP, sanitizeToolPairing, generateSessionTitle, generateAiSessionTitle, estimateSessionHistoryTokens, estimateRequestMessageTokens, estimateContextTokens, DEFAULT_SESSION_TITLE, OFFICE_TOOL_RESULT_COMPACT, normalizeTodos, sessionLastUserActivity, isGhostSession, parseToolArguments, normalizeAskQuestionArgs, toolCallSignature, repeatCallVerdict, pruneRepeatState, noteRepeatResult, buildRepeatReminder, toRequestImages, MCP_AND_SKILLS_GUIDELINES } from '@/stores/chatStore'
-import type { ChatMessage, MessageAttachment } from '@/types'
+import { useChatStore, reconcileInterruptedRuns, stopGitBranchPolling, trimHistoryForContext, compactToolResults, compactToolCallArgs, compactStoredToolCallArgs, estimateRequestViewHistoryTokens, buildWorkerHandoff, workerDispatchCapReached, sanitizeToolPairing, generateSessionTitle, generateAiSessionTitle, estimateSessionHistoryTokens, estimateRequestMessageTokens, estimateContextTokens, DEFAULT_SESSION_TITLE, OFFICE_TOOL_RESULT_COMPACT, normalizeTodos, sessionLastUserActivity, isGhostSession, parseToolArguments, normalizeAskQuestionArgs, toolCallSignature, repeatCallVerdict, pruneRepeatState, noteRepeatResult, buildRepeatReminder, toRequestImages, pruneSupersededErrors, MCP_AND_SKILLS_GUIDELINES } from '@/stores/chatStore'
+import type { ChatMessage, MessageAttachment, ApiConfigGroup } from '@/types'
 import { useUIStore } from '@/stores/uiStore'
+import { useConfigStore } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { createToolRegistry } from '@/services/tools/ToolRegistry'
 
@@ -271,6 +272,46 @@ describe('chatStore message management', () => {
     expect(md).toContain('你')
     expect(md).toContain('世界')
     expect(md).toContain('用户') // role markers
+  })
+})
+
+describe('chatStore pruneSupersededErrors', () => {
+  const base = { sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1 }
+  const errMsg = (content: string, id = 'err') => ({
+    ...base,
+    id,
+    role: 'assistant' as const,
+    content,
+    error: { type: 'auth' as const, message: 'API 请求失败：无效的 API Key' },
+  })
+
+  it('drops an error placeholder once a later attempt succeeded', () => {
+    const messages: ChatMessage[] = [
+      { ...base, id: 'u1', role: 'user', content: 'hello' },
+      errMsg('API 请求失败：无效的 API Key'),
+      { ...base, id: 'a1', role: 'assistant', content: 'done' },
+    ]
+    const pruned = pruneSupersededErrors(messages)
+    expect(pruned.map((m) => m.id)).toEqual(['u1', 'a1'])
+    expect(pruned.map((m) => m.sortOrder)).toEqual([0, 1])
+  })
+
+  it('keeps partial streamed output but clears the error mark', () => {
+    const messages: ChatMessage[] = [
+      errMsg('这是失败前已经流出的半截回答'),
+    ]
+    const pruned = pruneSupersededErrors(messages)
+    expect(pruned).toHaveLength(1)
+    expect(pruned[0].content).toBe('这是失败前已经流出的半截回答')
+    expect(pruned[0].error).toBeUndefined()
+  })
+
+  it('is a no-op (same reference) when no message carries an error', () => {
+    const messages: ChatMessage[] = [
+      { ...base, id: 'u1', role: 'user', content: 'hello' },
+      { ...base, id: 'a1', role: 'assistant', content: 'hi' },
+    ]
+    expect(pruneSupersededErrors(messages)).toBe(messages)
   })
 })
 
@@ -596,6 +637,53 @@ describe('chatStore office context compaction', () => {
     expect(estimateSessionHistoryTokens(withArgs)).toBeGreaterThan(estimateSessionHistoryTokens(contentOnly) + 1_000)
   })
 
+  it('compactStoredToolCallArgs applies the same 8-round rule to stored arguments', () => {
+    const longBody = 'x'.repeat(4_000)
+    const rounds = Array.from({ length: 10 }, (_, i) => ({
+      role: 'assistant' as const,
+      content: `round ${i}`,
+      toolCalls: [{ id: `t${i}`, name: 'write_file', arguments: { path: `C:/p/f${i}.ts`, content: longBody } }],
+    }))
+    const result = compactStoredToolCallArgs(rounds)
+    const first = result[0].toolCalls![0] as unknown as { arguments: { path: string; content: string } }
+    // The 2 oldest rounds are compacted; the path survives, the body is a preview.
+    expect(first.arguments.path).toBe('C:/p/f0.ts')
+    expect(first.arguments.content).toContain('已省略')
+    expect(first.arguments.content.length).toBeLessThan(longBody.length)
+    // The newest 8 rounds keep their exact objects (no needless copies).
+    expect(result[8]).toBe(rounds[8])
+    expect(result[9]).toBe(rounds[9])
+    // The stored history itself is untouched — the UI must keep the full body.
+    const original = rounds[0].toolCalls[0] as unknown as { arguments: { content: string } }
+    expect(original.arguments.content).toBe(longBody)
+  })
+
+  it('estimateRequestViewHistoryTokens drops old write bodies the request no longer sends', () => {
+    const longBody = 'x'.repeat(20_000)
+    const rounds = Array.from({ length: 10 }, (_, i) => ({
+      role: 'assistant' as const,
+      content: '',
+      toolCalls: [{ id: `t${i}`, name: 'write_file', arguments: { path: `C:/p/f${i}.ts`, content: longBody } }],
+    }))
+    const stored = estimateSessionHistoryTokens(rounds)
+    const requestView = estimateRequestViewHistoryTokens(rounds)
+    // 2 × 20k chars ≈ 12k tokens of consumed file bodies are no longer sent.
+    expect(requestView).toBeLessThan(stored - 8_000)
+    expect(requestView).toBeGreaterThan(stored - 14_000)
+  })
+
+  it('estimateRequestViewHistoryTokens leaves read calls and short bodies alone', () => {
+    const rounds = Array.from({ length: 10 }, (_, i) => ({
+      role: 'assistant' as const,
+      content: '',
+      toolCalls: [
+        { id: `r${i}`, name: 'read_file', arguments: { path: `C:/p/f${i}.ts` } },
+        { id: `w${i}`, name: 'write_file', arguments: { path: `C:/p/g${i}.ts`, content: 'short' } },
+      ],
+    }))
+    expect(estimateRequestViewHistoryTokens(rounds)).toBe(estimateSessionHistoryTokens(rounds))
+  })
+
   it('office profile compacts older medium results that the default profile keeps', () => {
     const tools = Array.from({ length: 12 }, (_, i) => ({
       role: 'tool' as const,
@@ -652,9 +740,90 @@ describe('chatStore worker dispatch handoff', () => {
   })
 
   it('caps a single dispatch only for role workers', () => {
-    expect(workerDispatchCapReached(undefined, WORKER_DISPATCH_TOKEN_CAP)).toBe(false)
-    expect(workerDispatchCapReached('tm-developer', WORKER_DISPATCH_TOKEN_CAP - 1)).toBe(false)
-    expect(workerDispatchCapReached('tm-developer', WORKER_DISPATCH_TOKEN_CAP)).toBe(true)
+    const cap = 3_000_000
+    expect(workerDispatchCapReached(undefined, cap, cap)).toBe(false)
+    expect(workerDispatchCapReached('tm-developer', cap - 1, cap)).toBe(false)
+    expect(workerDispatchCapReached('tm-developer', cap, cap)).toBe(true)
+    // 预算耗尽时 cap=0：首轮请求前就应停下。
+    expect(workerDispatchCapReached('tm-developer', 0, 0)).toBe(true)
+  })
+})
+
+describe('worker sessions follow the director config group', () => {
+  const group = (id: string, defaultModel: string): ApiConfigGroup => ({
+    id,
+    name: id,
+    baseUrl: 'https://example.com/v1',
+    apiKey: 'test-key',
+    systemPrompt: '',
+    defaultModel,
+    provider: 'openai',
+    customHeaders: {},
+    createdAt: 1,
+    updatedAt: 1,
+  })
+  const oldGroup = group('cfg-follow-old', 'old-model')
+  const newGroup = group('cfg-follow-new', 'new-model')
+  const originalConfigState = useConfigStore.getState()
+
+  beforeEach(() => {
+    useChatStore.setState({
+      ...initialState,
+      sessions: [],
+      activeSessionId: null,
+      runningSessionIds: [],
+      undoStack: [],
+      queuedMessagesBySession: {},
+    })
+    useConfigStore.setState({ configGroups: [oldGroup, newGroup], activeConfigGroupId: oldGroup.id })
+  })
+
+  afterAll(() => {
+    useConfigStore.setState(originalConfigState, true)
+  })
+
+  it('rebinds idle workers to the director group and staffs missing slots with it', () => {
+    const devId = useChatStore.getState().createWorkerSession(
+      oldGroup.id, 'C:/proj', 'tm-developer', 4, '业务研发-1',
+    )
+    useChatStore.getState().ensureWorkers('C:/proj', newGroup.id)
+
+    const workers = useChatStore.getState().sessions.filter((s) => s.workerRole && s.projectPath === 'C:/proj')
+    expect(workers).toHaveLength(4)
+    expect(workers.every((w) => w.configGroupId === newGroup.id)).toBe(true)
+    const dev = workers.find((w) => w.id === devId)!
+    expect(dev.model).toBe('new-model')
+  })
+
+  it('leaves a running worker on its group (never swaps credentials mid-run)', () => {
+    const devId = useChatStore.getState().createWorkerSession(
+      oldGroup.id, 'C:/proj', 'tm-developer', 4, '业务研发-1',
+    )
+    useChatStore.setState({ runningSessionIds: [devId] })
+    useChatStore.getState().ensureWorkers('C:/proj', newGroup.id)
+
+    const dev = useChatStore.getState().sessions.find((s) => s.id === devId)!
+    expect(dev.configGroupId).toBe(oldGroup.id)
+    // Missing slots are still created with the director group.
+    const others = useChatStore.getState().sessions.filter((s) => s.workerRole && s.id !== devId)
+    expect(others.length).toBe(3)
+    expect(others.every((w) => w.configGroupId === newGroup.id)).toBe(true)
+  })
+
+  it('starts new hires on the project director group, not the global active group', () => {
+    const directorId = useChatStore.getState().createSession(newGroup.id, 'C:/proj')
+    useChatStore.setState((st) => ({
+      sessions: st.sessions.map((s) => (
+        s.id === directorId ? { ...s, targetMode: true, projectPath: 'C:/proj' } : s
+      )),
+    }))
+    useConfigStore.setState({ activeConfigGroupId: oldGroup.id })
+
+    const res = useChatStore.getState().addWorker('C:/proj', 'dev')
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    const hired = useChatStore.getState().sessions.find((s) => s.id === res.id)!
+    expect(hired.configGroupId).toBe(newGroup.id)
   })
 })
 

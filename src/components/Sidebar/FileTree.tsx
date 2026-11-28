@@ -302,9 +302,12 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
   const handleFileChanged = useCallback((changedPath: string) => {
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
     refreshTimerRef.current = setTimeout(() => {
-      refreshDir(parentDir(changedPath))
+      // A bulk event (the main process coalesces a large burst into the root
+      // path) refreshes the root itself — parentDir(root) is outside the
+      // workspace and refreshDir would ignore it.
+      refreshDir(samePath(changedPath, rootPath) ? rootPath : parentDir(changedPath))
     }, 300)
-  }, [refreshDir])
+  }, [refreshDir, rootPath])
 
   // Fetch git status and apply to file entries
   const fetchGitStatus = useCallback(async () => {
@@ -509,6 +512,12 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
 export default memo(FileTree)
 
 // Helper functions
+/** Same file/dir path under Windows' separator and case rules. */
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return norm(a) === norm(b)
+}
+
 /** Parent of a file/dir path (handles both / and \ separators). */
 function parentDir(p: string): string {
   const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
