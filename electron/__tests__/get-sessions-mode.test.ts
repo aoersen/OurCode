@@ -103,4 +103,32 @@ describe.skipIf(!sqliteUsable)('SQLiteStore.getSessions — one-company history 
     const all = store.getSessions().map((s) => s.id)
     expect(all).toEqual(expect.arrayContaining(['a', 'b']))
   })
+
+  it('withMessages:false returns list metadata + count without parsing bodies', () => {
+    store.saveSession(makeSession({
+      id: 'lazy',
+      mode: 'main',
+      messages: [
+        { id: 'm1', role: 'user', content: 'hello', sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1 },
+        { id: 'm2', role: 'assistant', content: 'hi', sortOrder: 1, contextFiles: [], tokenCount: 0, createdAt: 2 },
+      ],
+    }))
+
+    const [light] = store.getSessions('main', { withMessages: false })
+    expect(light.id).toBe('lazy')
+    expect(light.messages).toEqual([])
+    expect(light.messagesLoaded).toBe(false)
+    expect(light.messageCount).toBe(2)
+
+    // Per-session hydration returns the exact body, with pairing backfill.
+    const messages = store.getSessionMessages('lazy')
+    expect(messages.map((m) => m.content)).toEqual(['hello', 'hi'])
+  })
+
+  it('the legacy full query still marks bodies as loaded', () => {
+    store.saveSession(makeSession({ id: 'full', mode: 'main' }))
+    const [full] = store.getSessions('main')
+    expect(full.messagesLoaded).toBe(true)
+    expect(full.messageCount).toBe(0)
+  })
 })

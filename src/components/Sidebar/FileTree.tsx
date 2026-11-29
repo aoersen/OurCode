@@ -209,10 +209,43 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
   // (quick project switching used to race and show the wrong files).
   const loadSeqRef = useRef(0)
 
+  // Coalesced children merges. Merging one directory into the tree is an O(tree)
+  // walk (applyChildrenBatch); a root refresh that reloads every expanded
+  // directory — a watcher burst, a build, or the restored fold state on mount —
+  // used to pay that walk once per directory. Children arriving within the same
+  // frame are merged in a single pass instead, which keeps the renderer at
+  // frame rate while hundreds of listings stream in.
+  const pendingChildrenRef = useRef<Map<string, FileEntry[]> | null>(null)
+  const childrenFlushRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const flushChildUpdates = useCallback(() => {
+    if (childrenFlushRef.current !== null) {
+      clearTimeout(childrenFlushRef.current)
+      childrenFlushRef.current = null
+    }
+    const pending = pendingChildrenRef.current
+    pendingChildrenRef.current = null
+    if (pending && pending.size > 0) setFiles((prev) => applyChildrenBatch(prev, pending))
+  }, [])
+
+  const queueChildUpdate = useCallback((dirPath: string, children: FileEntry[]) => {
+    if (!pendingChildrenRef.current) pendingChildrenRef.current = new Map()
+    pendingChildrenRef.current.set(dirPath, children)
+    if (childrenFlushRef.current === null) {
+      childrenFlushRef.current = setTimeout(flushChildUpdates, 16)
+    }
+  }, [flushChildUpdates])
+
   // Switching projects restores THAT project's own fold state (the component
   // instance is reused across projects, so state must not leak between them).
   useEffect(() => {
     loadSeqRef.current++
+    // Children queued for the previous project must not land in the new tree.
+    pendingChildrenRef.current = null
+    if (childrenFlushRef.current !== null) {
+      clearTimeout(childrenFlushRef.current)
+      childrenFlushRef.current = null
+    }
     setExpandedDirs(new Set([rootPath, ...loadExpandedDirs(rootPath)]))
     setSearchQuery('')
     setScrollTop(0) // stale offset from the previous project must not persist
@@ -237,16 +270,14 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
       if (!entry.isDirectory || !expandedDirsRef.current.has(entry.path)) continue
       const children = await loadFiles(entry.path)
       if (seq !== loadSeqRef.current) return // project switched mid-load — discard
-      // updateEntryChildren is a pure function — its RETURN VALUE is the new
-      // tree (a shallow copy never mutates the stored entries, so passing a
-      // fresh `[...prev]` copy and ignoring the result would silently drop the
-      // children and leave expanded folders empty). Pass it straight through,
-      // exactly like toggleDir does for one-off expansions.
-      setFiles((prev) => updateEntryChildren(prev, entry.path, children))
+      // Queue instead of applying per directory: the merge walks the whole tree,
+      // and a watcher burst / restored fold state reloads every expanded folder
+      // at once. Same pure shallow-copy merge, just coalesced per frame.
+      queueChildUpdate(entry.path, children)
       // Nested expanded folders inside this one
       await loadExpandedChildren(children, seq)
     }
-  }, [loadFiles])
+  }, [loadFiles, queueChildUpdate])
 
   // Load root files (and re-load children of every expanded directory, so a
   // watcher-triggered refresh does NOT flatten the tree)
@@ -258,7 +289,8 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
     setFiles(rootEntries)
     if (initial) setIsLoading(false)
     await loadExpandedChildren(rootEntries, seq)
-  }, [rootPath, loadFiles, loadExpandedChildren])
+    flushChildUpdates()
+  }, [rootPath, loadFiles, loadExpandedChildren, flushChildUpdates])
 
   // Parent-triggered manual refresh — the tree-view header's refresh button
   // bumps `refreshSignal`. The ref starts at the CURRENT signal so a remount
@@ -283,6 +315,7 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
       if (seq !== loadSeqRef.current) return
       setFiles(entries)
       await loadExpandedChildren(entries, seq)
+      flushChildUpdates()
       return
     }
     // Only reload directories that are actually visible (expanded) — a change
@@ -290,9 +323,10 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
     if (!expandedDirsRef.current.has(dirPath)) return
     const children = await loadFiles(dirPath)
     if (seq !== loadSeqRef.current) return
-    setFiles((prev) => updateEntryChildren(prev, dirPath, children))
+    queueChildUpdate(dirPath, children)
     await loadExpandedChildren(children, seq)
-  }, [rootPath, loadFiles, loadExpandedChildren])
+    flushChildUpdates()
+  }, [rootPath, loadFiles, loadExpandedChildren, queueChildUpdate, flushChildUpdates])
 
   /** Watcher callback. Saves are explicit now (autosave was removed), so there
    *  is no per-keystroke event flood to filter — even files open in the editor
@@ -353,6 +387,10 @@ function FileTree({ rootPath, refreshSignal, onOpenFile }: FileTreeProps) {
     return () => {
       cancelled = true
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+      if (childrenFlushRef.current !== null) {
+        clearTimeout(childrenFlushRef.current)
+        childrenFlushRef.current = null
+      }
       releaseTreeWatch(rootPath)
       unsubscribe?.()
     }
@@ -540,14 +578,23 @@ function findEntry(entries: FileEntry[], path: string): FileEntry | null {
  *  subtrees don't re-render. Returns the SAME array when `path` is not present
  *  (e.g. the folder was removed meanwhile). */
 function updateEntryChildren(entries: FileEntry[], path: string, children: FileEntry[]): FileEntry[] {
+  return applyChildrenBatch(entries, new Map([[path, children]]))
+}
+
+/** Same merge for MANY directories in one tree walk — a frame may deliver
+ *  listings for dozens of expanded folders (watcher burst / restored fold
+ *  state), and walking the tree once per folder multiplied that cost by the
+ *  number of folders loaded. Reference-preserving for untouched subtrees. */
+function applyChildrenBatch(entries: FileEntry[], batch: Map<string, FileEntry[]>): FileEntry[] {
   let changed = false
   const next = entries.map((entry) => {
-    if (entry.path === path) {
+    const replacement = batch.get(entry.path)
+    if (replacement) {
       changed = true
-      return { ...entry, children }
+      return { ...entry, children: replacement }
     }
     if (entry.children) {
-      const newChildren = updateEntryChildren(entry.children, path, children)
+      const newChildren = applyChildrenBatch(entry.children, batch)
       if (newChildren !== entry.children) {
         changed = true
         return { ...entry, children: newChildren }

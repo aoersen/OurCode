@@ -72,8 +72,13 @@ export interface ElectronAPI {
   getConfigGroups: () => Promise<import('@shared/types').ApiConfigGroup[]>
   saveConfigGroup: (group: any) => Promise<import('@shared/types').ApiConfigGroup>
   deleteConfigGroup: (id: string) => Promise<void>
-  getSessions: (mode?: 'main' | 'office' | 'claw') => Promise<import('@shared/types').ChatSession[]>
+  getSessions: (
+    mode?: 'main' | 'office' | 'claw',
+    opts?: { withMessages?: boolean },
+  ) => Promise<import('@shared/types').ChatSession[]>
+  getSessionMessages: (sessionId: string) => Promise<import('@shared/types').ChatMessage[]>
   saveSession: (session: any) => Promise<import('@shared/types').ChatSession>
+  saveSessionMeta: (session: any) => Promise<import('@shared/types').ChatSession>
   deleteSession: (id: string) => Promise<void>
   /** Durable sub-agent run records (office 任务流 / 代码变更 / 终端 回看) */
   getSubagentRuns: (sessionIds: string[]) => Promise<Array<{ toolCallId: string; record: import('@shared/types').SubAgentProgress }>>

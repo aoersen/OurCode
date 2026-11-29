@@ -8,6 +8,9 @@ import { DEFAULT_PREFERENCES } from './types'
 import { setLocale, resolveLocale, setSystemLocale, getSystemLocale, type LanguagePreference } from './i18n'
 import { installBudgetFuse, flushBudgetWrites } from './services/targetMode/budget'
 import { IS_OFFICE } from './utils/windowMode'
+// Register Monaco's worker factories up front (URL-only, no editor code); the
+// editor itself stays lazy via EditorContainer. See monacoWorkers.ts.
+import './editor/monacoWorkers'
 
 /**
  * Load persisted preferences + system locale BEFORE the first render so the

@@ -35,6 +35,11 @@ const TOOL_LABEL_KEYS: Record<string, TranslationKey> = {
   ask_user_question: 'tool.askUserQuestion', web_search: 'tool.webSearch', read_url: 'tool.readUrl',
 }
 
+/** 工具名 → i18n 标签 key（时间线步骤行与工具胶囊共用同一套名称）。 */
+export function toolLabelKey(toolName: string): TranslationKey | undefined {
+  return TOOL_LABEL_KEYS[toolName]
+}
+
 /** Extract a compact display key from a tool call's arguments */
 export function extractKey(tc: ToolStepRowProps['toolCall']): string {
   switch (tc.name) {

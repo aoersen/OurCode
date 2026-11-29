@@ -151,6 +151,39 @@ describe('FileIndexService', () => {
     expect(await idx.searchContent(join(root, '..', 'outside.ts'), 'greet', {})).toBeNull()
   })
 
+  it('does not build the index on markWatched (opening a project must stay cheap)', async () => {
+    const root = makeProject()
+    const idx = new FileIndexService(new FileSystemService())
+    idx.markWatched(root)
+
+    // 打开项目只标记 watched：清单还没建，第一次查询回退 rg/遍历（返回 null），
+    // 后台才开始建索引。这里是「打开大工程卡死主进程」的回归护栏。
+    expect(await idx.searchFiles(root, 'app')).toBeNull()
+    // 后台构建完成后，同一个实例的下一次查询命中索引（轮询，避免 CI 慢机器抖动）。
+    let byName: string[] | null = null
+    for (let i = 0; i < 40 && !byName; i++) {
+      await new Promise((r) => setTimeout(r, 50))
+      byName = await idx.searchFiles(root, 'app')
+    }
+    expect(byName).toContain(join(root, 'src', 'app.ts'))
+  })
+
+  it('skips generated build-output directories (out_749 / dist_v2)', async () => {
+    const root = makeProject()
+    mkdirSync(join(root, 'out_749', 'res'), { recursive: true })
+    writeFileSync(join(root, 'out_749', 'res', 'bundle.js'), 'const BUILT_ARTIFACT = 1\n')
+    mkdirSync(join(root, 'dist_v2'), { recursive: true })
+    writeFileSync(join(root, 'dist_v2', 'chunk.js'), 'const BUILT_ARTIFACT = 2\n')
+
+    const idx = new FileIndexService(new FileSystemService())
+    idx.markWatched(root)
+    await idx.ensureIndex(root)
+
+    const hits = await idx.searchContent(root, 'BUILT_ARTIFACT', {})
+    expect(hits).toHaveLength(0)
+    expect(await idx.searchFiles(root, 'bundle.js')).not.toContain(join(root, 'out_749', 'res', 'bundle.js'))
+  })
+
   it('caps content budget with limited flag (huge contents)', async () => {
     // 用小于预算但超单文件上限的内容验证：超大文件不索引、不崩溃
     const root = makeProject()

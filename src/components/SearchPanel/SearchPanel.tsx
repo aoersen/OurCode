@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { SearchResult } from '@/types'
@@ -24,38 +24,77 @@ export default function SearchPanel() {
   // search panel on every editorStore change (cursor moves while editing).
   const openFile = useEditorStore((s) => s.openFile)
 
-  const handleSearch = useCallback(async () => {
-    if (!query.trim()) {
+  // 递增序号：只接受最后一次查询的结果。输入很快时，前一次搜索的慢结果
+  // 回来不能覆盖后一次查询（否则面板会闪回旧结果）。
+  const searchSeq = useRef(0)
+  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const handleSearch = useCallback(async (rawQuery: string) => {
+    const q = rawQuery.trim()
+    if (!q) {
+      searchSeq.current++
       setResults([])
+      setIsSearching(false)
       return
     }
 
     const rootPath = useUIStore.getState().rootPath
     if (!rootPath) return
 
+    const seq = ++searchSeq.current
     setIsSearching(true)
     try {
-      const searchResults = await window.electronAPI.searchInFiles(rootPath, query, {
+      const searchResults = await window.electronAPI.searchInFiles(rootPath, q, {
         caseSensitive,
         wholeWord,
         regex: useRegex,
         filePattern: filePattern.trim() || undefined,
         excludeFolders: excludeFolders.trim() || undefined,
+        mode: 'content', // 面板要行号/行内容；files 形态见 agent 的 search_in_files
+        maxResults: 500,
       })
+      if (seq !== searchSeq.current) return // 过期结果直接丢弃
       setResults(searchResults)
-      // Expand all files with results
-      setExpandedFiles(new Set(searchResults.map((r) => r.filePath)))
+      // 小结果集自动展开；几百条结果全展开会让首次渲染明显卡顿
+      const files = new Set(searchResults.map((r) => r.filePath))
+      setExpandedFiles(files.size <= 10 ? files : new Set())
     } catch (error) {
-      console.error('搜索失败:', error)
+      if (seq === searchSeq.current) console.error('搜索失败:', error)
     } finally {
-      setIsSearching(false)
+      if (seq === searchSeq.current) setIsSearching(false)
     }
-  }, [query, caseSensitive, wholeWord, useRegex, filePattern, excludeFolders])
+  }, [caseSensitive, wholeWord, useRegex, filePattern, excludeFolders])
+
+  // 输入即搜：300ms 去抖，改选项/过滤条件也会重新触发。回车仍然立即搜索。
+  useEffect(() => {
+    const q = query.trim()
+    if (!q) {
+      searchSeq.current++
+      setResults([])
+      setIsSearching(false)
+      return
+    }
+    debounceTimer.current = setTimeout(() => {
+      debounceTimer.current = null
+      void handleSearch(q)
+    }, 300)
+    return () => {
+      if (debounceTimer.current) {
+        clearTimeout(debounceTimer.current)
+        debounceTimer.current = null
+      }
+    }
+  }, [query, handleSearch])
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     // IME 组合期间的回车是确认候选词，不触发搜索
     if (e.key === 'Enter' && !isComposingEvent(e)) {
-      handleSearch()
+      // 回车立即搜，取消尚未触发的去抖，避免同一查询跑两遍
+      if (debounceTimer.current) {
+        clearTimeout(debounceTimer.current)
+        debounceTimer.current = null
+      }
+      void handleSearch(query)
     }
   }
 
@@ -160,7 +199,7 @@ export default function SearchPanel() {
     }
 
     // Re-search
-    handleSearch()
+    void handleSearch(query)
   }
 
   // Group results by file

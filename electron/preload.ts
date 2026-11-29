@@ -104,8 +104,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getConfigGroups: () => ipcRenderer.invoke(IPC_CHANNELS.STORE_GET_CONFIG_GROUPS),
   saveConfigGroup: (group: any) => ipcRenderer.invoke(IPC_CHANNELS.STORE_SAVE_CONFIG_GROUP, group),
   deleteConfigGroup: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.STORE_DELETE_CONFIG_GROUP, id),
-  getSessions: (mode?: 'main' | 'office' | 'wechat') => ipcRenderer.invoke(IPC_CHANNELS.STORE_GET_SESSIONS, mode),
+  getSessions: (mode?: 'main' | 'office' | 'wechat', opts?: { withMessages?: boolean }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.STORE_GET_SESSIONS, mode, opts),
+  getSessionMessages: (sessionId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.STORE_GET_SESSION_MESSAGES, sessionId),
   saveSession: (session: any) => ipcRenderer.invoke(IPC_CHANNELS.STORE_SAVE_SESSION, session),
+  saveSessionMeta: (session: any) => ipcRenderer.invoke(IPC_CHANNELS.STORE_SAVE_SESSION_META, session),
   deleteSession: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.STORE_DELETE_SESSION, id),
   getSubagentRuns: (sessionIds: string[]) => ipcRenderer.invoke('store:getSubagentRuns', sessionIds),
   saveSubagentRun: (toolCallId: string, record: any) => ipcRenderer.invoke('store:saveSubagentRun', toolCallId, record),
@@ -193,7 +197,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // Search
-  searchInFiles: (dirPath: string, query: string, options?: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; filePattern?: string; excludeFolders?: string }) =>
+  searchInFiles: (dirPath: string, query: string, options?: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; filePattern?: string; excludeFolders?: string; mode?: 'files' | 'content'; maxResults?: number; includeIgnored?: boolean }) =>
     ipcRenderer.invoke(IPC_CHANNELS.SEARCH_IN_FILES, dirPath, query, options),
   searchFiles: (dirPath: string, query: string) => ipcRenderer.invoke('search:files', dirPath, query),
 

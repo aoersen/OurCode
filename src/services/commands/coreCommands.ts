@@ -30,10 +30,10 @@ async function openFolderFlow(): Promise<void> {
 }
 
 /** Export the active session in the given format. */
-function exportActiveSession(format: 'markdown' | 'json'): void {
+async function exportActiveSession(format: 'markdown' | 'json'): Promise<void> {
   const session = useChatStore.getState().getActiveSession()
   if (!session) return
-  const data = useChatStore.getState().exportSession(session.id, format)
+  const data = await useChatStore.getState().exportSession(session.id, format)
   const blob = new Blob([data], { type: format === 'markdown' ? 'text/markdown' : 'application/json' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')

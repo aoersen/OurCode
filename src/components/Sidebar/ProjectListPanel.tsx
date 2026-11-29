@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 import { useUIStore } from '@/stores/uiStore'
-import { useChatStore, sessionLastUserActivity, isGhostSession } from '@/stores/chatStore'
+import { useChatStore, sessionLastUserActivity, isGhostSession, sessionMessageCount } from '@/stores/chatStore'
 import { useConfigStore } from '@/stores/configStore'
 import ProjectSections from './ProjectSections'
 import { notifyGitChanged } from '@/services/git'
@@ -630,7 +630,7 @@ export default function ProjectListPanel() {
                         // card's own "新建对话" button uses.
                         onDoubleClick={(e) => e.stopPropagation()}
                         onContextMenu={(e) => openSessionMenu(e, session)}
-                        title={`${session.title} · ${session.messages.length} 条消息`}
+                        title={`${session.title} · ${sessionMessageCount(session)} 条消息`}
                       >
                         <SessionStatusDot
                           running={runningSessionIds.includes(session.id)}

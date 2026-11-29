@@ -1,6 +1,7 @@
 import { basename } from 'path'
 import picomatch from 'picomatch'
 import { FileSystemService } from './file-system'
+import { isGeneratedDir } from './generated-dirs'
 import type { FileEntry } from '../../shared/types'
 
 /**
@@ -13,18 +14,28 @@ import type { FileEntry } from '../../shared/types'
  * 由 fs:watch（chokidar）回调增量更新：单个文件改动原地刷新该文件，事件
  * 风暴（整目录 checkout / 批量操作）去抖后整体重建。索引是 best-effort：
  * 只有 watched 的根才会用内存索引提供服务；超预算（limited）或未监听
- * 的根回退给 main.ts 里的 ripgrep / Node 遍历（search:inFiles handler 的
- * 调用链：索引 → rg → 遍历）。
+ * 的根回退给 main.ts 里的 ripgrep / Node 遍历。内容搜索的调用链现在是
+ * rg → 索引 → 遍历：rg 原生多线程且不占主进程；索引只在 rg 不可用时兜底。
  */
 
 /** 内容索引只索引这些源码扩展名（与 renderer context.ts 的检索口径一致） */
 export const SOURCE_EXTENSIONS_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cpp|h|hpp|cs|rb|php|swift|vue|svelte|html|css|scss|json|yaml|yml|sql|sh|md|toml|ini)$/
 
-const DEFAULT_EXCLUDE_FOLDERS = ['node_modules', '.git', 'dist', 'build', 'out']
 /** 索引跳过超大文件（rg / 遍历会兜底处理它们） */
 const MAX_INDEX_FILE_BYTES = 5 * 1024 * 1024
 /** 内容索引内存预算：达到后停止读取内容（文件清单仍是完整的，只影响内容搜索） */
 const INDEX_BUDGET_BYTES = 64 * 1024 * 1024
+/**
+ * 索引规模上限。超过就放弃索引（后续搜索直接走 ripgrep / 遍历），而不是硬着头皮
+ * 把几十万个文件全部 stat + 读取——那样的构建与 chokidar 的初始扫描叠加会吃光
+ * libuv 线程池，让整个主进程几十秒无法响应。
+ */
+const MAX_INDEX_FILES = 20_000
+const MAX_INDEX_DIRS = 4_000
+/** 内容读取的并发上限（libuv 默认线程池只有 4 个线程，读文件一次排队太多会挤死它） */
+const READ_CONCURRENCY = 8
+/** 遍历/读取每批之后让出一次事件循环，保证 IPC、定时器、窗口消息照常处理 */
+const yieldToLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 /** 1 秒内超过该数量的事件视为「风暴」，整根重建而非逐文件更新 */
 const BURST_THRESHOLD = 20
 const BURST_WINDOW_MS = 1000
@@ -83,6 +94,8 @@ interface RootIndex {
   lastBuildAt: number
   /** One rebuild is already chained behind the in-flight scan. */
   rebuildQueued: boolean
+  /** Index abandoned because the tree exceeded MAX_INDEX_FILES — never rebuild. */
+  disabled: boolean
 }
 
 export class FileIndexService {
@@ -100,21 +113,36 @@ export class FileIndexService {
     return path === r || path.startsWith(r + '/')
   }
 
-  /** 标记根已监听（fs:watch 时调用）并预热索引 */
+  /**
+   * 标记根已监听（fs:watch 时调用）。
+   *
+   * 这里刻意 **不** 立刻构建索引：打开一个带构建产物的工程时，全树 walk +
+   * 逐文件读取会和 chokidar 的初始扫描一起吃光 libuv 的 fs 线程池（默认只有
+   * 4 个线程），主进程处理不了任何 fs IPC，窗口直接「未响应」。索引改为第一次
+   * 真正用到时再后台构建（见 kickBackgroundBuild），打开项目本身不再有额外开销。
+   */
   markWatched(root: string): void {
     const idx = this.getOrCreate(root)
     idx.watched = true
-    this.ensureIndex(root).catch(() => { /* 索引失败不阻塞 watcher */ })
   }
 
   ensureIndex(root: string): Promise<void> {
     const idx = this.getOrCreate(root)
     idx.lastUsed = Date.now()
     if (idx.building) return idx.building
-    if (idx.listReady) return Promise.resolve()
+    if (idx.listReady || idx.disabled) return Promise.resolve()
     idx.building = this.build(idx).finally(() => { idx!.building = null })
     this.prune()
     return idx.building
+  }
+
+  /**
+   * 懒构建：第一次查询落到内存索引上时在后台建一次，本次查询仍返回 null
+   * （调用方回退 ripgrep / 遍历），下一次查询就能命中索引。
+   */
+  private kickBackgroundBuild(idx: RootIndex | undefined): void {
+    if (!idx || !idx.watched || idx.disabled || idx.listReady || idx.building) return
+    void this.ensureIndex(idx.root).catch(() => { /* 索引失败不阻塞搜索 */ })
   }
 
   private getOrCreate(root: string): RootIndex {
@@ -135,75 +163,106 @@ export class FileIndexService {
       lastUsed: 0,
       lastBuildAt: 0,
       rebuildQueued: false,
+      disabled: false,
     }
     this.indexes.set(k, idx)
     return idx
   }
 
-  /** 遍历 + 读取内容建索引（幂等，可安全地重复调用触发重建） */
+  /**
+   * 遍历 + 读取内容建索引（幂等，可安全地重复调用触发重建）。
+   *
+   * 两阶段、全程有界：先只收集文件清单（每批条目让出事件循环），再以
+   * READ_CONCURRENCY 并发读取源码内容（每批让出一次）。超过 MAX_INDEX_FILES /
+   * MAX_INDEX_DIRS 直接放弃索引——继续硬走只会拖死主进程，搜索交给 rg 兜底。
+   */
   private async build(idx: RootIndex): Promise<void> {
     const files = new Map<string, IndexedFile>()
+    const rootPrefix = idx.root.replace(/[\\/]+$/, '')
+    let dirs = 0
+    let aborted = false
+
+    try {
+      const walk = async (dir: string): Promise<void> => {
+        if (aborted) return
+        if (++dirs > MAX_INDEX_DIRS) { aborted = true; return }
+        let entries: FileEntry[]
+        try {
+          entries = await this.fs.listDir(dir)
+        } catch {
+          return
+        }
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i]
+          if (entry.isHidden) continue
+          if (entry.isDirectory) {
+            if (isGeneratedDir(entry.name || '')) continue
+            await walk(entry.path)
+            if (aborted) return
+            continue
+          }
+          if (files.size >= MAX_INDEX_FILES) { aborted = true; return }
+          files.set(normPath(entry.path), {
+            abs: entry.path,
+            rel: entry.path.slice(rootPrefix.length),
+            size: entry.size ?? 0,
+            mtimeMs: entry.modifiedAt ?? 0,
+            lines: null,
+          })
+          // 大目录（几千条）里每 128 个条目让出一次，主进程的 IPC / 窗口消息
+          // 才不会被一次遍历按住。
+          if ((i & 127) === 127) await yieldToLoop()
+        }
+        await yieldToLoop()
+      }
+      await walk(idx.root)
+    } catch {
+      aborted = true
+    }
+
+    if (aborted) {
+      idx.files = new Map()
+      idx.listReady = false
+      idx.contentReady = false
+      idx.limited = true
+      idx.disabled = true
+      idx.lastUsed = Date.now()
+      idx.lastBuildAt = Date.now()
+      console.warn(
+        `[file-index] ${idx.root} 文件数量超过索引上限（${MAX_INDEX_FILES} 个 / ${MAX_INDEX_DIRS} 个目录），` +
+        '搜索改用 ripgrep',
+      )
+      return
+    }
+
+    // 阶段二：预算内按有界并发读取源码内容。
     let contentBytes = 0
     let limited = false
-    const rootPrefix = idx.root.replace(/[\\/]+$/, '')
-    await this.walkFiles(idx.root, rootPrefix, files, async (entry, rel) => {
-      const file: IndexedFile = {
-        abs: entry.path,
-        rel,
-        size: entry.size ?? 0,
-        mtimeMs: entry.modifiedAt ?? 0,
-        lines: null,
-      }
-      files.set(normPath(entry.path), file)
-      // 预算耗尽后不再读任何文件内容（清单仍完整）
-      if (limited) return
-      if (!SOURCE_EXTENSIONS_RE.test(entry.name)) return
-      if ((entry.size ?? 0) > MAX_INDEX_FILE_BYTES) return
-      contentBytes += entry.size ?? 0
-      if (contentBytes > INDEX_BUDGET_BYTES) {
-        limited = true
-        return
-      }
-      try {
-        const { content } = await this.fs.readFile(entry.path)
-        file.lines = content.split('\n')
-      } catch {
-        file.lines = null
-      }
-    })
+    const all = Array.from(files.values())
+    for (let i = 0; i < all.length && !limited; i += READ_CONCURRENCY) {
+      const batch = all.slice(i, i + READ_CONCURRENCY)
+      await Promise.all(batch.map(async (file) => {
+        if (limited) return
+        if (!SOURCE_EXTENSIONS_RE.test(basename(file.abs))) return
+        if (file.size > MAX_INDEX_FILE_BYTES) return
+        if (contentBytes > INDEX_BUDGET_BYTES) { limited = true; return }
+        contentBytes += file.size
+        try {
+          const { content } = await this.fs.readFile(file.abs)
+          file.lines = content.split('\n')
+        } catch {
+          file.lines = null
+        }
+      }))
+      await yieldToLoop()
+    }
+
     idx.files = files
     idx.listReady = true
     idx.contentReady = !limited
     idx.limited = limited
     idx.lastUsed = Date.now()
     idx.lastBuildAt = Date.now()
-  }
-
-  /** 递归遍历收集文件清单；onFile 按需读内容。entry.path 以 dir 为前缀，
-   *  相对路径 = path.slice(rootPrefix.length)。 */
-  private async walkFiles(
-    dir: string,
-    rootPrefix: string,
-    files: Map<string, IndexedFile>,
-    onFile: (entry: FileEntry, rel: string) => void | Promise<void>,
-  ): Promise<void> {
-    let entries: FileEntry[]
-    try {
-      entries = await this.fs.listDir(dir)
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (entry.isHidden) continue
-      if (entry.isDirectory) {
-        const dirName = entry.name || ''
-        if (DEFAULT_EXCLUDE_FOLDERS.includes(dirName)) continue
-        await this.walkFiles(entry.path, rootPrefix, files, onFile)
-      } else {
-        const rel = entry.path.slice(rootPrefix.length)
-        await onFile(entry, rel)
-      }
-    }
   }
 
   /** 内容搜索。仅当「已监听 + 内容索引就绪 + 简单子串查询」时用内存索引；
@@ -235,6 +294,7 @@ export class FileIndexService {
     const idx = this.indexes.get(this.key(root))
     if (!idx) {
       const host = this.hostIndexOf(root)
+      if (host && !host.listReady) this.kickBackgroundBuild(host)
       const file = host && host.watched && host.listReady ? host.files.get(normPath(root)) : undefined
       if (host && file && file.lines) {
         host.lastUsed = Date.now()
@@ -243,7 +303,11 @@ export class FileIndexService {
       }
       return null
     }
-    if (!idx.listReady || !idx.contentReady || !idx.watched) return null
+    if (!idx.listReady || !idx.contentReady || !idx.watched) {
+      // 索引还没建（打开项目不再预热）：后台建一次，本次交给 rg/遍历。
+      this.kickBackgroundBuild(idx)
+      return null
+    }
     idx.lastUsed = Date.now()
 
     const hits: IndexedContentHit[] = []
@@ -301,7 +365,12 @@ export class FileIndexService {
   /** 文件名搜索。同样只在已监听的根用内存清单，否则返回 null。 */
   async searchFiles(root: string, query: string, maxResults = 50): Promise<string[] | null> {
     const idx = this.indexes.get(this.key(root))
-    if (!idx || !idx.listReady || !idx.watched) return null
+    if (!idx) return null
+    if (!idx.listReady || !idx.watched) {
+      // 懒构建（见 markWatched）：第一次搜索先回退 rg/遍历，索引随后就绪。
+      this.kickBackgroundBuild(idx)
+      return null
+    }
     if (!query) return []
     idx.lastUsed = Date.now()
 
@@ -328,6 +397,10 @@ export class FileIndexService {
   onFileChanged(path: string): void {
     for (const idx of this.indexes.values()) {
       if (!this.isUnder(idx.root, path)) continue
+      // 索引还没建（懒构建）或被判定「太大、放弃索引」：没有任何需要维护的
+      // 状态。以前这里会对每个改动文件 stat + read，项目里一次构建能触发几千次，
+      // 全是白做的 IO。
+      if (!idx.listReady || idx.disabled) continue
       const now = Date.now()
       if (now - idx.burstSince > BURST_WINDOW_MS) {
         idx.burstCount = 0
@@ -375,6 +448,8 @@ export class FileIndexService {
   }
 
   private scheduleRebuild(idx: RootIndex): void {
+    // 超过规模上限、已放弃索引的根不再重建（搜索走 rg）。
+    if (idx.disabled) return
     // Coalesce: a burst arriving while a rebuild is already queued must not
     // keep sliding the timer forward.
     if (idx.rebuildTimer) return

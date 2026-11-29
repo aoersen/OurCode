@@ -250,10 +250,10 @@ export default function TitleBar() {
           if (session) useChatStore.getState().clearMessages(session.id)
         }},
         { separator: true, label: '' },
-        { label: t('menu.agent.exportMd'), action: () => {
+        { label: t('menu.agent.exportMd'), action: async () => {
           const session = useChatStore.getState().getActiveSession()
           if (session) {
-            const md = useChatStore.getState().exportSession(session.id, 'markdown')
+            const md = await useChatStore.getState().exportSession(session.id, 'markdown')
             const blob = new Blob([md], { type: 'text/markdown' })
             const url = URL.createObjectURL(blob)
             const a = document.createElement('a')
@@ -263,10 +263,10 @@ export default function TitleBar() {
             URL.revokeObjectURL(url)
           }
         }},
-        { label: t('menu.agent.exportJson'), action: () => {
+        { label: t('menu.agent.exportJson'), action: async () => {
           const session = useChatStore.getState().getActiveSession()
           if (session) {
-            const json = useChatStore.getState().exportSession(session.id, 'json')
+            const json = await useChatStore.getState().exportSession(session.id, 'json')
             const blob = new Blob([json], { type: 'application/json' })
             const url = URL.createObjectURL(blob)
             const a = document.createElement('a')

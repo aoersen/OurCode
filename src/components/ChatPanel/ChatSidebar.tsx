@@ -1,5 +1,5 @@
-import { useState, useMemo } from 'react'
-import { useChatStore, sessionLastUserActivity, isGhostSession } from '@/stores/chatStore'
+import { useState, useMemo, useEffect } from 'react'
+import { useChatStore, sessionLastUserActivity, isGhostSession, sessionMessageCount } from '@/stores/chatStore'
 import { useI18n } from '@/i18n/useI18n'
 import { getLocale } from '@/i18n'
 import { useSessionMenu } from './sessionMenu'
@@ -45,6 +45,21 @@ export default function ChatSidebar({ onClose }: ChatSidebarProps) {
     for (const s of sessions) if (s.planStatus === 'pending_approval') ids.add(s.id)
     return ids
   }, [pendingQuestion, pendingApproval, batchApproval, decisionBacklog, sessions])
+
+  // Cross-session full-text search needs message bodies. They are lazy-loaded
+  // now, so entering a query hydrates the remaining sessions once (cached by
+  // `messagesLoaded` — typing more characters does not re-fetch).
+  const [searchHydrating, setSearchHydrating] = useState(false)
+  useEffect(() => {
+    if (!searchQuery.trim()) return
+    if (!useChatStore.getState().sessions.some((s) => s.messagesLoaded === false)) return
+    let cancelled = false
+    setSearchHydrating(true)
+    void useChatStore.getState().loadAllSessionMessages().finally(() => {
+      if (!cancelled) setSearchHydrating(false)
+    })
+    return () => { cancelled = true }
+  }, [searchQuery])
 
   // Filter sessions based on search query, archive status, and pin sorting
   const filteredSessions = useMemo(() => {
@@ -196,7 +211,10 @@ export default function ChatSidebar({ onClose }: ChatSidebarProps) {
           )}
         </div>
         {searchQuery && (
-          <div className="text-[11px] text-nova-text-muted mt-1">
+          <div className="text-[11px] text-nova-text-muted mt-1 flex items-center gap-1.5">
+            {searchHydrating && (
+              <span className="w-2.5 h-2.5 rounded-full border border-nova-border border-t-nova-accent animate-spin" />
+            )}
             {t('chat.foundSessions', { count: filteredSessions.length })}
           </div>
         )}
@@ -211,7 +229,7 @@ export default function ChatSidebar({ onClose }: ChatSidebarProps) {
         ) : (
           filteredSessions.map((session) => {
             const isActive = session.id === activeSessionId
-            const messageCount = session.messages.length
+            const messageCount = sessionMessageCount(session)
             const matchSnippet = getMatchSnippet(session.id)
 
             return (

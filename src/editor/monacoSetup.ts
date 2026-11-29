@@ -23,38 +23,13 @@ import 'monaco-editor/esm/vs/language/json/monaco.contribution'
 // The TypeScript service is by far the heaviest contribution (~4 MB), so it is
 // NOT statically imported here — ensureLanguageService() pulls it in lazily
 // the first time a .ts/.js model is opened, keeping the startup chunk smaller.
-import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
-import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker'
-import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker'
-import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker'
-import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
+// Worker wiring lives in its own tiny module (registered eagerly from main.tsx)
+// so `MonacoEnvironment` exists before this lazy chunk is ever loaded.
+import './monacoWorkers'
 import { registerSnippets } from './snippets'
 
 registerSnippets()
 
-if (typeof self !== 'undefined') {
-  self.MonacoEnvironment = {
-    getWorker(_workerId: string, label: string): Worker {
-      switch (label) {
-        case 'json':
-          return new jsonWorker()
-        case 'css':
-        case 'scss':
-        case 'less':
-          return new cssWorker()
-        case 'html':
-        case 'handlebars':
-        case 'razor':
-          return new htmlWorker()
-        case 'typescript':
-        case 'javascript':
-          return new tsWorker()
-        default:
-          return new editorWorker()
-      }
-    },
-  }
-}
 
 // ── Lazy language services ──────────────────────────────────────────────────
 // Language contributions must be registered BEFORE a model with that language

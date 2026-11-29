@@ -14,8 +14,6 @@ import { useMemoryStore } from './stores/memoryStore'
 import { useWorkflowStore } from './stores/workflowStore'
 import { useAICommandsStore } from './stores/aiCommandsStore'
 import { useShortcutStore } from './stores/shortcutStore'
-import { ensureProblemsSubscription, useProblemsStore } from './stores/problemsStore'
-import { ensureLspDiagnosticsSubscription } from './services/lsp/lspClient'
 import { ensureDebugEventSubscription } from './stores/debugStore'
 import { initClawBridge } from './services/claw/clawBridge'
 import { initOfficeClawRelay } from './services/office/clawRelay'
@@ -104,11 +102,9 @@ export default function App() {
         const backups = await window.electronAPI.listBackups()
         if (backups.length > 0) setPendingBackups(backups)
       } catch { /* ignore */ }
-      // Live diagnostics: follow Monaco's marker stream into the Problems panel
-      ensureProblemsSubscription()
-      useProblemsStore.getState().refresh()
-      // LSP diagnostics → markers (opt-in language servers)
-      ensureLspDiagnosticsSubscription()
+      // Monaco marker stream + LSP diagnostics subscriptions moved into
+      // EditorContainer's mount effect — they need Monaco and cannot report
+      // anything before an editor exists.
       // Debug Adapter Protocol events (single session)
       ensureDebugEventSubscription()
       setReady(true)

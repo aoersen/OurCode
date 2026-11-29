@@ -191,13 +191,25 @@ export { DEFAULT_SESSION_TITLE }
 /** 从未使用的"幽灵会话"：没有消息、标题仍是默认的"新对话"、且未置顶/归档。
  *  新建后啥也不干的空对话不应出现在任何会话列表里（首条消息发出后才算真正的
  *  会话，进入列表并持久化）——否则"新建对话"会堆积一堆空白会话。 */
-export function isGhostSession(s: Pick<ChatSession, 'messages' | 'title' | 'pinnedAt' | 'archivedAt'>): boolean {
+export function isGhostSession(s: Pick<ChatSession, 'messages' | 'title' | 'pinnedAt' | 'archivedAt'> & { messagesLoaded?: boolean }): boolean {
+  // A list-only session has an empty in-memory body but may hold real history —
+  // treating it as a ghost would let a switch discard it (and skip saving).
+  if (s.messagesLoaded === false) return false
   return (
     s.messages.length === 0 &&
     (!s.title || s.title === DEFAULT_SESSION_TITLE) &&
     !s.pinnedAt &&
     !s.archivedAt
   )
+}
+
+/** Display/lookup count for a session: live length when the body is loaded,
+ *  otherwise the DB-side count from the list query. Never forces hydration. */
+export function sessionMessageCount(
+  s: Pick<ChatSession, 'messages' | 'messageCount' | 'messagesLoaded'>,
+): number {
+  if (s.messagesLoaded === false) return s.messageCount ?? s.messages.length
+  return s.messages.length
 }
 
 /** Derive a concise conversation title from the first user message: first
@@ -1216,6 +1228,10 @@ export interface ChatState {
 
   // Session management
   loadSessions: () => Promise<void>
+  /** Hydrate one list-only session's messages from SQLite (no-op once loaded). */
+  loadSessionMessages: (sessionId: string) => Promise<void>
+  /** Hydrate every list-only session — used by cross-session search. */
+  loadAllSessionMessages: () => Promise<void>
   /** Claw 桥接专用：把 mode='claw' 的会话并入本窗口状态（不进主界面列表）。 */
   loadClawSessions: (sessions: ChatSession[]) => void
   /** 微信桥接专用：本轮任务开始前把当前工作区快照进会话记录。 */
@@ -1290,7 +1306,7 @@ export interface ChatState {
   toggleArchive: (sessionId: string) => void
 
   // Import/Export
-  exportSession: (sessionId: string, format: 'markdown' | 'json') => string
+  exportSession: (sessionId: string, format: 'markdown' | 'json') => Promise<string>
   importSession: (data: string) => void
 
   // Persistence
@@ -1699,6 +1715,47 @@ export function trimHistoryForContext(messages: RequestMessage[], modelId: strin
 }
 
 /**
+ * Recover tool_call_id on a rebuilt request when the stored tool messages lost
+ * it. The agent loop appends one assistant tool_calls message followed by its
+ * tool responses in call order, so the ids can be re-assigned positionally.
+ *
+ * Why this must run on the request path and not only on load: a session that
+ * stays in memory never passes through the SQLite load/backfill, so tool
+ * messages created without an id (addMessage used to drop the field) reach
+ * `sanitizeToolPairing` as orphans. It then drops EVERY tool result and strips
+ * the assistant toolCalls — the next user turn silently loses the whole tool
+ * history, and the provider-reported context drops by tens of thousands of
+ * tokens ("上下文用量怎么变小了"). Idempotent: already-paired messages keep
+ * their id (still consuming it from the pending list so the rest of the round
+ * pairs in order). Exported for unit tests.
+ */
+export function backfillRequestToolCallIds(messages: RequestMessage[]): RequestMessage[] {
+  let pending: string[] = []
+  let changed = false
+  const out = messages.map((m) => {
+    if (m.role === 'assistant') {
+      pending = (m.toolCalls ?? []).map((tc) => tc.id).filter((id): id is string => !!id)
+      return m
+    }
+    if (m.role === 'tool') {
+      if (m.toolCallId) {
+        const at = pending.indexOf(m.toolCallId)
+        if (at >= 0) pending.splice(at, 1)
+        return m
+      }
+      if (pending.length === 0) return m
+      changed = true
+      return { ...m, toolCallId: pending.shift()! }
+    }
+    // A user/system turn ends the round: leftover ids never got a response and
+    // must stay unpaired (sanitizeToolPairing strips them, the safe degradation).
+    pending = []
+    return m
+  })
+  return changed ? out : messages
+}
+
+/**
  * Restore the API's tool-call pairing invariant on a rebuilt history: an
  * assistant message that declares tool_calls must be followed by tool messages
  * answering EVERY declared tool_call_id, and a tool message is only valid as
@@ -1799,11 +1856,25 @@ const toolExecutor = new ToolExecutor()
  */
 const _persistedSessionIds = new Set<string>()
 
+/** In-flight lazy message loads, one per session — a rapid session switch or a
+ *  search-triggered hydrate must not issue duplicate IPC/SQLite reads. */
+const _sessionMessagesInflight = new Map<string, Promise<void>>()
+
 /** 已确认写入磁盘的图片附件（messageId → 该消息附件 id 集合的签名）。agent 每
  *  一轮都会整会话保存一次，而一张截图 base64 就有几百 KB，重复序列化 + 跨 IPC
  *  传输会白白拖慢长任务；首存之后从保存载荷里剥掉，主进程的 UPSERT 用 COALESCE
  *  保留既有副本（附件一旦发出就不会变）。 */
 const _durableAttachmentIds = new Map<string, string>()
+
+/** Per-session save serialization: metadata edits and agent-round saves can
+ *  overlap, and two IPC writes racing on the same message rows could land out
+ *  of order. Each save runs after the previous one for the same session. */
+const _saveChains = new Map<string, Promise<void>>()
+
+/** messageId → the exact message object last written to SQLite (per session).
+ *  Message updates replace objects instead of mutating them, so reference
+ *  equality is a cheap dirty bit: only changed/added rows go over IPC. */
+const _savedMessageSnapshots = new Map<string, Map<string, ChatMessage>>()
 
 export function attachmentSignature(msg: Pick<ChatMessage, 'attachments'>): string {
   return (msg.attachments || []).map((a) => a.id).sort().join(',')
@@ -2961,7 +3032,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   loadSessions: async () => {
     try {
       // 只加载本窗口模式的会话：对话窗口 mode='main'，一人公司窗口 mode='office'。
-      const sessions = await window.electronAPI.getSessions(WINDOW_MODE)
+      // 列表查询只取元数据 + message_count；消息正文在会话激活时按需拉取
+      // （loadSessionMessages），启动不再解析/传输全部历史工具结果。
+      const sessions = await window.electronAPI.getSessions(WINDOW_MODE, { withMessages: false })
       // 旧数据回填 lastUserMessageAt：从最后一条用户消息推导，避免升级后
       // 排序/显示时间回退到 updatedAt（会被 agent 活动刷新而跳动）。
       // agentMode 也一律归一为 'agent'——chat 模式已移除，升级前的旧会话
@@ -2994,6 +3067,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         const target = restored || candidates[0]
         if (target) {
           set({ activeSessionId: target.id })
+          // Hydrate the restored conversation's body before the app continues
+          // with preference/tab restore — the chat panel must never treat a
+          // list-only session as an empty conversation.
+          await get().loadSessionMessages(target.id)
           // 恢复会话后同步加载它的回滚快照（checkpoints）——否则应用重启后
           // 「文件改动汇总框」会因 checkpoints 数组为空而不显示，直到用户
           // 再次手动点击会话（setActiveSession）才加载。
@@ -3008,9 +3085,60 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
           }
         }
       }
+      // 一人公司窗口的总监/员工任务面板、看板与排队中心都是跨会话读消息的，
+      // 而且办公室模式会话数远少于主窗口。后台补齐正文，避免任务流显示为空。
+      if (IS_OFFICE) void get().loadAllSessionMessages()
     } catch (error) {
       console.error('加载会话失败:', error)
     }
+  },
+
+  loadSessionMessages: async (sessionId) => {
+    const target = get().sessions.find((s) => s.id === sessionId)
+    // Undefined means the body is already authoritative (new/imported/forked
+    // session, or a caller that loaded with messages).
+    if (!target || target.messagesLoaded !== false) return
+    const inflight = _sessionMessagesInflight.get(sessionId)
+    if (inflight) return inflight
+    const task = (async () => {
+      try {
+        const messages = await window.electronAPI.getSessionMessages(sessionId)
+        // Rows just read from SQLite are already durable — seed the dirty
+        // tracker so the next save only ships live messages appended while
+        // this fetch was in flight (if any).
+        _savedMessageSnapshots.set(sessionId, new Map(messages.map((m) => [m.id, m])))
+        set((s) => ({
+          sessions: s.sessions.map((sess) => {
+            if (sess.id !== sessionId || sess.messagesLoaded !== false) return sess
+            // A live run may append while the read is in flight — keep those
+            // rows after the stored body instead of clobbering them.
+            const storedIds = new Set(messages.map((m) => m.id))
+            const live = sess.messages.filter((m) => !storedIds.has(m.id))
+            const merged = live.length > 0 ? [...messages, ...live] : messages
+            return {
+              ...sess,
+              messages: merged,
+              messagesLoaded: true,
+              messageCount: Math.max(sess.messageCount ?? 0, merged.length),
+            }
+          }),
+        }))
+      } catch (error) {
+        console.error('加载会话消息失败:', error)
+      } finally {
+        _sessionMessagesInflight.delete(sessionId)
+      }
+    })()
+    _sessionMessagesInflight.set(sessionId, task)
+    return task
+  },
+
+  loadAllSessionMessages: async () => {
+    // Sequential by design: this runs for cross-session search, and firing a
+    // dozen parallel multi-megabyte IPC reads would block the main thread for
+    // longer than the search itself.
+    const pending = get().sessions.filter((s) => s.messagesLoaded === false).map((s) => s.id)
+    for (const id of pending) await get().loadSessionMessages(id)
   },
 
   loadClawSessions: (list) => {
@@ -3020,7 +3148,14 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => {
       const known = new Set(s.sessions.map((x) => x.id))
       const incoming = list
-        .map((x) => ({ ...reconcileInterruptedRuns(x), agentMode: 'agent' as const, mode: 'claw' as const }))
+        .map((x) => ({
+          ...reconcileInterruptedRuns(x),
+          agentMode: 'agent' as const,
+          mode: 'claw' as const,
+          // The bridge passes full sessions; treat their bodies as authoritative.
+          messagesLoaded: true,
+          messageCount: x.messages?.length ?? x.messageCount ?? 0,
+        }))
         .filter((x) => !known.has(x.id))
       for (const x of incoming) _persistedSessionIds.add(x.id)
       if (incoming.length === 0) return s
@@ -3101,6 +3236,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       model: getLastModelForGroup(configGroupId),
       modelParams: DEFAULT_MODEL_PARAMS,
       messages: [],
+      messagesLoaded: true,
+      messageCount: 0,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       // Every conversation runs in agent mode now — the chat/agent toggle is
@@ -3152,6 +3289,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       model: initialModelForGroup(configGroupId),
       modelParams: DEFAULT_MODEL_PARAMS,
       messages: [],
+      messagesLoaded: true,
+      messageCount: 0,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       agentMode: 'agent',
@@ -3327,6 +3466,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     window.electronAPI.checkpointDelete(sessionId)
     void window.electronAPI.wireLogDeleteSession(sessionId).catch(() => {})
     _persistedSessionIds.delete(sessionId)
+    _savedMessageSnapshots.delete(sessionId)
+    _saveChains.delete(sessionId)
     // Remove the session's spilled tool-output files (best-effort cache cleanup)
     void window.electronAPI.spillDeleteSession(sessionId).catch(() => {})
     // Drop the executor's per-session read-tracking (read-before-write guard)
@@ -3408,6 +3549,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // a conversation the user just left.
     get().rebalanceDecisions()
     get().loadCheckpoints(sessionId)
+    // List-only session (startup list / another project's history): fetch its
+    // body now. The chat panel renders a loading state until this resolves.
+    void get().loadSessionMessages(sessionId)
   },
 
   getActiveSession: () => {
@@ -3602,6 +3746,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       thinking: msg.thinking,
       toolCalls: msg.toolCalls,
       toolResults: msg.toolResults,
+      // Standalone tool messages answer an assistant tool_call by id. Dropping
+      // this field makes the rebuilt request look like an orphaned tool result
+      // (sanitizeToolPairing deletes it), and the id can never be persisted —
+      // the store would rely on the load-time backfill forever.
+      toolCallId: msg.toolCallId,
       error: msg.error,
       createdAt: Date.now(),
       runId: msg.runId,
@@ -3762,7 +3911,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({
       sessions: s.sessions.map((sess) =>
         sess.id === sessionId
-          ? { ...sess, messages: [], updatedAt: Date.now() }
+          ? { ...sess, messages: [], messagesLoaded: true, messageCount: 0, updatedAt: Date.now() }
           : sess
       ),
     }))
@@ -3771,6 +3920,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   sendMessage: async (sessionId, content, contextFiles = [], attachments = [], opts) => {
     if (!sessionId) return
+
+    // A list-only session has an empty body in memory — appending the new turn
+    // before hydrating would make the agent build a history with no prior
+    // context (and a later full save would erase the stored messages).
+    await get().loadSessionMessages(sessionId)
 
     // One agent loop per session: while it is generating, type-ahead messages
     // queue instead of starting a second loop (ChatInput already queues via
@@ -3958,6 +4112,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       model: session.model,
       modelParams: session.modelParams,
       messages: forkMessages,
+      messagesLoaded: true,
+      messageCount: forkMessages.length,
       createdAt: now,
       updatedAt: now,
       lastUserMessageAt: deriveLastUserMessageAt({ ...session, messages: forkMessages }),
@@ -4009,7 +4165,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     get().saveSession(sessionId)
   },
 
-  exportSession: (sessionId, format) => {
+  exportSession: async (sessionId, format) => {
+    // Export must include the body even for a list-only session (the user can
+    // export any conversation from the session menu without activating it).
+    await get().loadSessionMessages(sessionId)
     const session = get().sessions.find((s) => s.id === sessionId)
     if (!session) return ''
 
@@ -4065,6 +4224,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         ...imported,
         id: sessionId,
         messages: imported.messages.map((m) => ({ ...m, id: uuidv4() })),
+        messagesLoaded: true,
+        messageCount: imported.messages.length,
         branches,
         activeBranchId,
         createdAt: Date.now(),
@@ -4094,20 +4255,70 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
   },
 
-  saveSession: async (sessionId) => {
-    const session = get().sessions.find((s) => s.id === sessionId)
-    if (!session) return
-    // 幽灵会话（新建后没发消息的空对话）不落盘：一旦真正写过一次才持续保存。
-    // 见 _persistedSessionIds 注释——这同时堵住了「删除全部消息后重启又回来」
-    // 的隐患（已落盘的会话不受影响）。
-    if (isGhostSession(session) && !_persistedSessionIds.has(sessionId)) return
-    _persistedSessionIds.add(sessionId)
-    await window.electronAPI.saveSession(stripDurableAttachments(session))
-    // Recorded only after the write resolved — a failed save keeps shipping the
-    // attachment payload on the next attempt.
-    for (const m of session.messages) {
-      if (m.attachments?.length) _durableAttachmentIds.set(m.id, attachmentSignature(m))
+  saveSession: (sessionId) => {
+    // Serialize per session; the body reads the LATEST state when it runs so a
+    // burst of updates coalesces into a diff against the last write.
+    const run = async () => {
+      const session = get().sessions.find((s) => s.id === sessionId)
+      if (!session) return
+      // 幽灵会话（新建后没发消息的空对话）不落盘：一旦真正写过一次才持续保存。
+      // 见 _persistedSessionIds 注释——这同时堵住了「删除全部消息后重启又回来」
+      // 的隐患（已落盘的会话不受影响）。
+      if (isGhostSession(session) && !_persistedSessionIds.has(sessionId)) return
+      _persistedSessionIds.add(sessionId)
+      // List-only session: its messages were never hydrated, so a full save
+      // would look like "history deleted" to the main process. Persist
+      // metadata only.
+      if (session.messagesLoaded === false) {
+        await window.electronAPI.saveSessionMeta({
+          ...session,
+          messages: undefined as unknown as ChatMessage[],
+        })
+        return
+      }
+
+      // Incremental payload: only rows whose object identity changed (or were
+      // added/removed) since the last successful write. On a long agent run
+      // this shrinks the average save from the whole transcript (multi-MB) to
+      // the one or two messages that actually moved.
+      const previous = _savedMessageSnapshots.get(sessionId)
+      const currentById = new Map(session.messages.map((m) => [m.id, m]))
+      const changed = previous
+        ? session.messages.filter((m) => previous.get(m.id) !== m)
+        : session.messages
+      const deleted = previous
+        ? [...previous.keys()].filter((id) => !currentById.has(id))
+        : []
+
+      // Snapshot the objects being sent BEFORE the await: any mutation that
+      // lands while the write is in flight must stay dirty for the next save.
+      const written = new Map(session.messages.map((m) => [m.id, m]))
+      const payload = {
+        ...stripDurableAttachments({ ...session, messages: changed }),
+        // An explicit array (even empty) switches the main process from
+        // full-table reconciliation to exact upsert/delete of this diff.
+        deletedMessageIds: deleted,
+      }
+      await window.electronAPI.saveSession(payload)
+      _savedMessageSnapshots.set(sessionId, written)
+      // Recorded only after the write resolved — a failed save keeps shipping
+      // the attachment payload on the next attempt.
+      for (const m of session.messages) {
+        if (m.attachments?.length) _durableAttachmentIds.set(m.id, attachmentSignature(m))
+      }
     }
+
+    const previous = _saveChains.get(sessionId)
+    // Start synchronously when nothing is in flight — callers (and tests) that
+    // mutate then save see the IPC call begin immediately; only overlapping
+    // saves are queued behind the previous one.
+    const task = previous ? previous.catch(() => {}).then(run) : run()
+    _saveChains.set(sessionId, task)
+    task.then(
+      () => { if (_saveChains.get(sessionId) === task) _saveChains.delete(sessionId) },
+      () => { if (_saveChains.get(sessionId) === task) _saveChains.delete(sessionId) },
+    )
+    return task
   },
 
   updateSessionModel: (sessionId, model, configGroupId) => {
@@ -4155,6 +4366,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     _inboundSeq.clear()
     _directorRunSeq.clear()
     _persistedSessionIds.clear()
+    _savedMessageSnapshots.clear()
+    _saveChains.clear()
     localStorage.removeItem(LAST_SESSION_KEY)
     set({
       sessions: [],
@@ -4413,8 +4626,14 @@ async function runAgentLoop(
   opts?: { agentModeOverride?: 'chat' | 'agent'; extraSystemText?: string; resumeRunId?: string; planApproved?: boolean; workspacePath?: string },
 ): Promise<void> {
   const chatStore = useChatStore.getState()
-  const session = chatStore.sessions.find((s) => s.id === sessionId)
+  let session = chatStore.sessions.find((s) => s.id === sessionId)
   if (!session) return
+  // Runs can be started by more than sendMessage (plan approval, target-mode
+  // auto-resume, claw). Hydrate the body first so the request history is real.
+  if (session.messagesLoaded === false) {
+    await chatStore.loadSessionMessages(sessionId)
+    session = useChatStore.getState().sessions.find((s) => s.id === sessionId) || session
+  }
 
   const configGroup = useConfigStore.getState().configGroups.find((g) => g.id === session.configGroupId)
   if (!configGroup) return
@@ -4747,7 +4966,12 @@ async function runAgentLoop(
         }
         // Self-reference adds nothing (the history is already in context).
         if (target.id === session.id) continue
-        blocks.push(buildReferenceBlock(target))
+        // Referenced sessions are lazy-loaded like any other list entry.
+        if (target.messagesLoaded === false) {
+          await useChatStore.getState().loadSessionMessages(target.id)
+        }
+        const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id) || target
+        blocks.push(buildReferenceBlock(fresh))
       }
       if (blocks.length > 0) dynamicContext += blocks.join('')
       if (unresolved.length > 0) {
@@ -5037,8 +5261,11 @@ async function runAgentLoop(
   // Tool-call pairing: a rebuild (or the trim above) can leave an assistant
   // tool_calls message without its tool responses — strip the unpaired side so
   // the provider doesn't reject the whole request with a 400 ("insufficient
-  // tool messages following tool_calls message").
-  messages = sanitizeToolPairing(messages)
+  // tool messages following tool_calls message"). Stored tool messages from
+  // older builds (and from addMessage before it copied toolCallId) carry no id;
+  // re-pair them by round order first, or EVERY tool result is dropped here and
+  // the model loses its whole tool history on each new turn.
+  messages = sanitizeToolPairing(backfillRequestToolCallIds(messages))
 
   // 准备阶段结束，即将进入首 token 等待——把分步耗时打出来，方便定位
   // 「准备上下文」慢在哪一步（UI 的占位行只显示最近完成的一步）。

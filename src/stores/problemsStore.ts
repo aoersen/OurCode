@@ -1,7 +1,7 @@
 import { create } from 'zustand'
-import { monaco } from '@/editor/monacoSetup'
+import type * as MonacoTypes from 'monaco-editor'
 import { useEditorStore } from '@/stores/editorStore'
-import { fileUri } from '@/editor/modelRegistry'
+import { loadMonacoModule } from '@/editor/monacoRuntime'
 
 export type ProblemSeverity = 'error' | 'warning' | 'info' | 'hint'
 
@@ -28,16 +28,24 @@ interface ProblemsState {
 
 const SEVERITY_RANK: Record<ProblemSeverity, number> = { error: 0, warning: 1, info: 2, hint: 3 }
 
+/**
+ * Monaco's MarkerSeverity enum values (Hint = 1, Info = 2, Warning = 4,
+ * Error = 8). Numeric values keep this module free of the Monaco runtime at
+ * import time — it is part of the startup graph via the StatusBar, and a static
+ * `monacoSetup` import here used to pull the whole editor into the first paint.
+ */
+const MARKER_SEVERITY = { Hint: 1, Info: 2, Warning: 4, Error: 8 } as const
+
 function markerToProblem(
-  marker: monaco.editor.IMarker,
+  marker: MonacoTypes.editor.IMarker,
   filePath: string,
   fileName: string,
 ): Problem {
   const severityMap: Record<number, ProblemSeverity> = {
-    [monaco.MarkerSeverity.Error]: 'error',
-    [monaco.MarkerSeverity.Warning]: 'warning',
-    [monaco.MarkerSeverity.Info]: 'info',
-    [monaco.MarkerSeverity.Hint]: 'hint',
+    [MARKER_SEVERITY.Error]: 'error',
+    [MARKER_SEVERITY.Warning]: 'warning',
+    [MARKER_SEVERITY.Info]: 'info',
+    [MARKER_SEVERITY.Hint]: 'hint',
   }
   return {
     filePath,
@@ -54,9 +62,10 @@ function markerToProblem(
 
 /** Reveal a position in the editor once its model matches the target file. */
 async function revealInEditor(filePath: string, line: number, column: number): Promise<void> {
-  const targetUri = fileUri(filePath).toString()
+  const { monaco } = await loadMonacoModule()
+  const targetUri = monaco.Uri.file(filePath).toString()
   for (let i = 0; i < 30; i++) {
-    const editor = (window as unknown as { __monacoEditor?: monaco.editor.IStandaloneCodeEditor }).__monacoEditor
+    const editor = (window as unknown as { __monacoEditor?: MonacoTypes.editor.IStandaloneCodeEditor }).__monacoEditor
     if (editor) {
       const model = editor.getModel()
       if (model?.uri.toString() === targetUri) {
@@ -79,33 +88,39 @@ export const useProblemsStore = create<ProblemsState>((set, get) => ({
 
   /** Re-read Monaco markers for every open model into the panel's list. */
   refresh: () => {
-    const openFiles = useEditorStore.getState().openFiles
-    // Map each open file to its model URI string for exact matching (Windows
-    // paths with backslashes normalize differently through Uri.parse)
-    const uriToFile = new Map<string, string>()
-    for (const f of openFiles) {
-      uriToFile.set(fileUri(f.path).toString(), f.path)
-    }
-
-    const problems: Problem[] = []
-    for (const marker of monaco.editor.getModelMarkers({})) {
-      const filePath = marker.resource ? uriToFile.get(marker.resource.toString()) : undefined
-      if (!filePath) continue
-      problems.push(markerToProblem(marker, filePath, filePath.split(/[/\\]/).pop() || filePath))
-    }
-    problems.sort((a, b) => {
-      if (a.filePath !== b.filePath) return a.filePath.localeCompare(b.filePath)
-      if (SEVERITY_RANK[a.severity] !== SEVERITY_RANK[b.severity]) {
-        return SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]
+    // Markers only exist once Monaco is loaded; the import resolves from cache
+    // when an editor/file is open, and stays a no-op-ish microtask otherwise.
+    void (async () => {
+      const { monaco } = await loadMonacoModule()
+      const openFiles = useEditorStore.getState().openFiles
+      // Map each open file to its model URI string for exact matching. `Uri.file`
+      // is the canonical conversion (the old `Uri.parse('file:///' + path)` left
+      // backslashes encoded differently on Windows).
+      const uriToFile = new Map<string, string>()
+      for (const f of openFiles) {
+        uriToFile.set(monaco.Uri.file(f.path).toString(), f.path)
       }
-      return a.line - b.line
-    })
-    // Monaco fires onDidChangeMarkers even when nothing actually changed;
-    // skipping the set when the list is identical keeps every subscriber
-    // (StatusBar counts, ProblemsPanel) from re-rendering on no-op marker flushes.
-    const current = get().problems
-    if (current.length === problems.length && JSON.stringify(current) === JSON.stringify(problems)) return
-    set({ problems })
+
+      const problems: Problem[] = []
+      for (const marker of monaco.editor.getModelMarkers({})) {
+        const filePath = marker.resource ? uriToFile.get(marker.resource.toString()) : undefined
+        if (!filePath) continue
+        problems.push(markerToProblem(marker, filePath, filePath.split(/[/\\]/).pop() || filePath))
+      }
+      problems.sort((a, b) => {
+        if (a.filePath !== b.filePath) return a.filePath.localeCompare(b.filePath)
+        if (SEVERITY_RANK[a.severity] !== SEVERITY_RANK[b.severity]) {
+          return SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]
+        }
+        return a.line - b.line
+      })
+      // Monaco fires onDidChangeMarkers even when nothing actually changed;
+      // skipping the set when the list is identical keeps every subscriber
+      // (StatusBar counts, ProblemsPanel) from re-rendering on no-op marker flushes.
+      const current = get().problems
+      if (current.length === problems.length && JSON.stringify(current) === JSON.stringify(problems)) return
+      set({ problems })
+    })()
   },
 
   openProblem: async (problem) => {
@@ -114,10 +129,17 @@ export const useProblemsStore = create<ProblemsState>((set, get) => ({
   },
 }))
 
-/** Subscribe to Monaco's marker stream once (module side-effect). */
+/**
+ * Subscribe to Monaco's marker stream once. Called from the editor mount (the
+ * only place markers can appear), so this no longer loads Monaco during app
+ * startup; the dynamic import resolves from cache there.
+ */
 let markersSubscribed = false
-export function ensureProblemsSubscription(): void {
+export async function ensureProblemsSubscription(): Promise<void> {
   if (markersSubscribed) return
   markersSubscribed = true
+  const { monaco } = await loadMonacoModule()
   monaco.editor.onDidChangeMarkers(() => useProblemsStore.getState().refresh())
+  // Pick up any markers created before the subscription (e.g. a second panel).
+  useProblemsStore.getState().refresh()
 }

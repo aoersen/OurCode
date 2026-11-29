@@ -105,7 +105,9 @@ export function createToolRegistry(): Tool[] {
     {
       name: 'search_in_files',
       description:
-        'Search for text content within files. Returns matching lines with file paths and line numbers. ' +
+        'Search for text content within files. Default mode "files" returns matching file paths with per-file match counts ' +
+        '(compact — use this first to locate where something lives). Set mode="content" to get matching lines with line numbers. ' +
+        'Ignored files (.gitignore: build output, dependencies) are skipped by default. ' +
         'query 默认按字面文本（大小写不敏感）搜索；搜索带括号/点号等特殊字符的模式时，' +
         '要么不转义直接传原文，要么设置 regex=true 并按正则转义后传入。' +
         'path 可以是目录，也可以是单个文件路径；要缩小范围请用 filePattern（如 "*.ts,*.tsx"），不要传文件路径来当目录。',
@@ -116,12 +118,26 @@ export function createToolRegistry(): Tool[] {
           query: { type: 'string', description: 'Text to search for (literal substring by default)' },
           regex: { type: 'boolean', description: 'Treat query as a regular expression instead of literal text (default false)' },
           filePattern: { type: 'string', description: 'Optional file pattern filter (e.g. "*.ts,*.tsx")' },
+          mode: {
+            type: 'string',
+            enum: ['files', 'content'],
+            description: 'Output shape. "files" (default): file paths + match counts, compact. "content": matching lines with line numbers (use when you need the exact code context).',
+          },
+          includeIgnored: {
+            type: 'boolean',
+            description: 'Also search files ignored by .gitignore (build output, dependencies). Default false — only set this when you specifically need generated/vendored files.',
+          },
         },
         required: ['path', 'query'],
       },
       execute: async (args) => {
         const { searchInFiles } = await import('@/services/tools/helpers')
-        return searchInFiles(args.path, args.query, args.filePattern, !!args.regex)
+        return searchInFiles(args.path, args.query, {
+          filePattern: args.filePattern,
+          regex: !!args.regex,
+          mode: args.mode === 'content' ? 'content' : 'files',
+          includeIgnored: !!args.includeIgnored,
+        })
       },
     },
 
@@ -1040,7 +1056,9 @@ export function createToolRegistry(): Tool[] {
         const rows = peers.map((s) => {
           const project = baseName(s.projectPath)
           const status = runningSessionIds.includes(s.id) ? '运行中' : '空闲'
-          return `| ${s.id} | ${s.title.replace(/\|/g, '\\|')} | ${s.model || '未配置'} | ${project} | ${s.messages.length} | ${status} |`
+          // List-only peers carry messageCount instead of a hydrated body.
+          const count = s.messagesLoaded === false ? (s.messageCount ?? 0) : s.messages.length
+          return `| ${s.id} | ${s.title.replace(/\|/g, '\\|')} | ${s.model || '未配置'} | ${project} | ${count} | ${status} |`
         })
         return (
           `发现 ${peers.length} 个会话（同进程内可直接互通）：\n\n` +
@@ -1137,8 +1155,12 @@ export function createToolRegistry(): Tool[] {
         if (!target) {
           return 'Error: 找不到目标会话。请先调用 list_agents 查看会话列表，或调用 search_sessions 按内容查找。'
         }
+        // The list keeps bodies unloaded until a session is activated; a tool
+        // read must hydrate it before formatting the transcript.
+        await useChatStore.getState().loadSessionMessages(target.id)
+        const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id) || target
         const selfNote = target.id === context?.sessionId ? '（这是当前会话）' : ''
-        return formatSessionTranscript(target, maxMessages) + selfNote
+        return formatSessionTranscript(fresh, maxMessages) + selfNote
       },
     },
     {
@@ -1158,6 +1180,8 @@ export function createToolRegistry(): Tool[] {
       execute: async (args) => {
         const { useChatStore } = await import('@/stores/chatStore')
         const { searchSessionsForQuery } = await import('@/services/sessionKnowledge')
+        // Cross-session content search needs hydrated bodies (lazy list load).
+        await useChatStore.getState().loadAllSessionMessages()
         const { sessions } = useChatStore.getState()
         const hits = searchSessionsForQuery(sessions, String(args.query || ''), Number(args.limit) || 5)
         if (hits.length === 0) return `没有会话包含 "${String(args.query || '').trim()}"`
@@ -1190,15 +1214,18 @@ export function createToolRegistry(): Tool[] {
         const { useChatStore } = await import('@/stores/chatStore')
         const { findSessionByIdOrTitle } = await import('@/services/sessionKnowledge')
         const { groupFileChangesBySession, formatFileChangeReport } = await import('@/services/fileChangeHistory')
-        const { sessions } = useChatStore.getState()
 
         let groups
         if (args.allSessions === true) {
+          // File changes live in message history — hydrate lazy list entries.
+          await useChatStore.getState().loadAllSessionMessages()
+          const { sessions } = useChatStore.getState()
           const maxSessions = Math.min(Math.max(Number(args.maxSessions) || 10, 1), 20)
           groups = groupFileChangesBySession(sessions, { excludeClaw: true, excludeArchived: true })
             .slice(0, maxSessions)
           if (groups.length === 0) return '所有会话都没有文件变更记录。'
         } else {
+          const { sessions } = useChatStore.getState()
           const wantsTarget = Boolean(args.targetSessionId || args.targetTitle)
           const target = wantsTarget
             ? findSessionByIdOrTitle(
@@ -1212,7 +1239,9 @@ export function createToolRegistry(): Tool[] {
               ? 'Error: 找不到目标会话。请先调用 list_agents 查看会话列表，或调用 search_sessions 按内容查找。'
               : 'Error: 当前没有激活会话，无法确定要查询的变更历史。'
           }
-          groups = groupFileChangesBySession([target])
+          await useChatStore.getState().loadSessionMessages(target.id)
+          const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id) || target
+          groups = groupFileChangesBySession([fresh])
           if (groups.length === 0) {
             return `会话「${target.title}」没有文件变更记录（没有通过 write_file / edit_file / multi_edit_file / delete_file / create_directory 改动过文件）。`
           }

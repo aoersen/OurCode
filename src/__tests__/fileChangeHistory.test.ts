@@ -18,7 +18,15 @@ const hoisted = vi.hoisted(() => ({
 }))
 
 vi.mock('@/stores/chatStore', () => ({
-  useChatStore: { getState: () => ({ sessions: hoisted.sessions }) },
+  useChatStore: {
+    getState: () => ({
+      sessions: hoisted.sessions,
+      // The tool hydrates lazy list entries before reading; these fixtures are
+      // already in-memory/loaded, so the hydration is a no-op.
+      loadSessionMessages: async () => {},
+      loadAllSessionMessages: async () => {},
+    }),
+  },
 }))
 
 let seq = 0

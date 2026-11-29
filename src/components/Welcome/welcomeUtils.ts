@@ -55,6 +55,13 @@ export function projectName(path: string | null | undefined): string {
  * one message, newest user activity first. A brand-new empty session is NOT a
  * resume target — "continue" must not land on a blank conversation.
  */
+/** True when a session has history. List-only sessions (lazy message loading)
+ *  carry `messageCount` instead of a hydrated `messages` array. */
+function hasConversation(s: ChatSession): boolean {
+  if (s.messagesLoaded === false) return (s.messageCount ?? 0) > 0
+  return Array.isArray(s.messages) && s.messages.length > 0
+}
+
 export function pickResumeSession(
   sessions: ChatSession[],
   activityOf: (s: ChatSession) => number,
@@ -63,8 +70,7 @@ export function pickResumeSession(
     (s) =>
       !s.archivedAt &&
       !!s.projectPath &&
-      Array.isArray(s.messages) &&
-      s.messages.length > 0,
+      hasConversation(s),
   )
   if (candidates.length === 0) return null
   return candidates.reduce((best, cur) =>
@@ -84,8 +90,7 @@ export function pickResumeSessionForProject(
     (s) =>
       s.projectPath === projectPath &&
       !s.archivedAt &&
-      Array.isArray(s.messages) &&
-      s.messages.length > 0,
+      hasConversation(s),
   )
   if (candidates.length === 0) return null
   return candidates.reduce((best, cur) =>
@@ -151,10 +156,10 @@ export function buildWelcomeProjects(
     if (!path || removed.has(path)) continue
     if (s.archivedAt || s.hidden || s.mode === 'claw') continue
     // A ghost session (never used) is not evidence that a project exists.
-    const hasConversation = Array.isArray(s.messages) && s.messages.length > 0
-    if (!hasConversation && !summaries.has(path)) continue
+    const hasChat = hasConversation(s)
+    if (!hasChat && !summaries.has(path)) continue
     const summary = ensure(path)
-    if (!hasConversation) continue
+    if (!hasChat) continue
     summary.sessionCount += 1
     const activity = activityOf(s)
     if (!summary.lastSession || activity > activityOf(summary.lastSession)) {

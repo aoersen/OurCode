@@ -11,7 +11,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getLastModelForGroup, setLastModelForGroup, isConfigGroupEnabled, useConfigStore } from '@/stores/configStore'
-import { useChatStore } from '@/stores/chatStore'
+import { useChatStore, sessionMessageCount } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { ApiConfigGroup, ModelInfo } from '@/types'
 
@@ -51,7 +51,7 @@ export function useWelcomeModelPicker(): WelcomeModelPicker {
   // message will actually run in, so its own model wins over the defaults.
   const pendingSession = useChatStore((s) => {
     const session = s.activeSessionId ? s.sessions.find((x) => x.id === s.activeSessionId) : undefined
-    return session && session.messages.length === 0 ? session : undefined
+    return session && sessionMessageCount(session) === 0 && session.messagesLoaded !== false ? session : undefined
   })
 
   const [open, setOpen] = useState(false)
@@ -90,7 +90,7 @@ export function useWelcomeModelPicker(): WelcomeModelPicker {
   const applyToPendingSession = useCallback((nextGroupId: string, nextModelId: string) => {
     const chat = useChatStore.getState()
     const session = chat.sessions.find((x) => x.id === chat.activeSessionId)
-    if (session && session.messages.length === 0) {
+    if (session && sessionMessageCount(session) === 0 && session.messagesLoaded !== false) {
       chat.updateSessionModel(session.id, nextModelId, nextGroupId)
     }
   }, [])

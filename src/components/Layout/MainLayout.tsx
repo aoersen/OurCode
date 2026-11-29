@@ -1,35 +1,53 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback, lazy, Suspense } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import TitleBar from './TitleBar'
 import StatusBar from './StatusBar'
 import Sidebar from '../Sidebar/Sidebar'
-import EditorContainer from '../Editor/EditorContainer'
 import TabBar from '../Editor/TabBar'
 import ChatPanel from '../ChatPanel/ChatPanel'
 import WelcomeHub from '../Welcome/WelcomeHub'
-import MemoryModal from '../ChatPanel/MemoryModal'
-import TerminalPanel from '../Terminal/TerminalPanel'
-import SettingsModal from '../Settings/SettingsModal'
-import CommandPalette from '../CommandPalette/CommandPalette'
-import QuickOpen from '../Sidebar/QuickOpen'
 import ContextMenu from '../Common/ContextMenu'
 import NotificationToasts from '../Common/NotificationToasts'
 import UnsavedDialog from '../Common/UnsavedDialog'
 import UpdateDialog from '../Common/UpdateDialog'
-import SkillRegistryModal from '../Skills/SkillRegistryModal'
-import ProblemsPanel from '../Editor/ProblemsPanel'
-import RecentFilesModal from '../Editor/RecentFilesModal'
-import DebugPanel from '../Editor/DebugPanel'
-import OfficeView from '../Office/OfficeView'
 import { useProblemsStore } from '@/stores/problemsStore'
 import { useRecentFilesStore } from '@/stores/recentFilesStore'
 import { useDebugStore } from '@/stores/debugStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
-import { useChatStore } from '@/stores/chatStore'
+import { useChatStore, sessionMessageCount } from '@/stores/chatStore'
 import { useUpdateStore } from '@/stores/updateStore'
 import { useShortcutStore, matchesShortcut } from '@/stores/shortcutStore'
 import { executeCommand } from '@/services/commands/commandRegistry'
 import { IS_OFFICE } from '@/utils/windowMode'
+
+/**
+ * Heavy surfaces are code-split. The editor chunk alone pulls Monaco (~9 MB
+ * with its language contributions), the terminal pulls xterm, and the office
+ * view + settings/skills dialogs are only reachable through explicit actions.
+ * Statically importing them put everything in the first-paint chunk, so a
+ * fresh window spent hundreds of ms parsing UI the user wasn't looking at.
+ */
+const EditorContainer = lazy(() => import('../Editor/EditorContainer'))
+const TerminalPanel = lazy(() => import('../Terminal/TerminalPanel'))
+const ProblemsPanel = lazy(() => import('../Editor/ProblemsPanel'))
+const DebugPanel = lazy(() => import('../Editor/DebugPanel'))
+const RecentFilesModal = lazy(() => import('../Editor/RecentFilesModal'))
+const SettingsModal = lazy(() => import('../Settings/SettingsModal'))
+const CommandPalette = lazy(() => import('../CommandPalette/CommandPalette'))
+const QuickOpen = lazy(() => import('../Sidebar/QuickOpen'))
+const SkillRegistryModal = lazy(() => import('../Skills/SkillRegistryModal'))
+const MemoryModal = lazy(() => import('../ChatPanel/MemoryModal'))
+const OfficeView = lazy(() => import('../Office/OfficeView'))
+
+/** Neutral placeholder while a lazily-loaded panel chunk is fetched/parsed. */
+function PanelFallback() {
+  return (
+    <div className="h-full w-full flex items-center justify-center text-[11px] text-nova-text-muted">
+      <span className="w-4 h-4 rounded-full border-2 border-nova-border border-t-nova-accent animate-spin" />
+    </div>
+  )
+}
 
 const COMPACT_BREAKPOINT = 1024
 const NARROW_BREAKPOINT = 768
@@ -67,8 +85,22 @@ export default function MainLayout() {
   // 「新建会话」= 欢迎对话页：活跃会话还没有任何消息时，对话区呈现欢迎页
   // （项目归属 + 续接 + 输入卡 + 起手模板），首条消息发出后自动切回聊天面板。
   // 正在跑的会话不算空白（运行中可能暂时没有消息），仍显示聊天面板。
-  const activeSession = useChatStore((s) =>
-    s.activeSessionId ? s.sessions.find((x) => x.id === s.activeSessionId) ?? null : null,
+  // Primitive projection: selecting the whole session object re-rendered this
+  // root layout on every message/tool-result append (the session object is
+  // replaced on each update). We only need "is there one / is it hydrated / is
+  // it empty", all of which are stable across message churn.
+  const { hasActiveSession, activeSessionLoaded, activeSessionEmpty } = useChatStore(
+    useShallow((s) => {
+      const session = s.activeSessionId
+        ? s.sessions.find((x) => x.id === s.activeSessionId) ?? null
+        : null
+      const loaded = session ? session.messagesLoaded !== false : true
+      return {
+        hasActiveSession: !!session,
+        activeSessionLoaded: loaded,
+        activeSessionEmpty: loaded && !!session && sessionMessageCount(session) === 0,
+      }
+    }),
   )
   const activeSessionRunning = useChatStore(
     (s) => !!s.activeSessionId && s.runningSessionIds.includes(s.activeSessionId),
@@ -76,7 +108,9 @@ export default function MainLayout() {
   const welcomeShown =
     !IS_OFFICE &&
     isChatVisible &&
-    (!activeSession || (activeSession.messages.length === 0 && !activeSessionRunning))
+    // A list-only session (messages not hydrated yet) is NOT an empty chat —
+    // showing the welcome hub there would look like its history vanished.
+    (!hasActiveSession || (activeSessionLoaded && activeSessionEmpty && !activeSessionRunning))
   const splitDirection = useEditorStore((s) => s.splitDirection)
   const splitRatios = useEditorStore((s) => s.splitRatios)
   const isProblemsOpen = useProblemsStore((s) => s.isOpen)
@@ -294,7 +328,11 @@ export default function MainLayout() {
                       {panelOrder.map((pid, index) => (
                         <div key={pid} className="flex-1 h-full min-w-0 min-h-0 overflow-hidden flex flex-col" style={panelOrder.length > 1 && splitRatios[index - 1] ? { flex: `0 0 ${splitRatios[index - 1] * 100}%` } : undefined}>
                           <TabBar panelId={pid} />
-                          <div className="flex-1 h-full min-h-0 flex flex-col"><EditorContainer panelId={pid} /></div>
+                          <div className="flex-1 h-full min-h-0 flex flex-col">
+                            <Suspense fallback={<PanelFallback />}>
+                              <EditorContainer panelId={pid} />
+                            </Suspense>
+                          </div>
                           {index < panelOrder.length - 1 && (
                             <div
                               className={`${splitDirection === 'horizontal' ? 'w-1 cursor-col-resize hover:bg-nova-accent/30' : 'h-1 cursor-row-resize hover:bg-nova-accent/30'} bg-nova-border shrink-0`}
@@ -346,13 +384,19 @@ export default function MainLayout() {
                 )}
               </div>
               {isProblemsOpen && (
-                <div className="shrink-0 rounded-xl overflow-hidden glass-chrome relative z-[6]" style={{ height: 160 }}><ProblemsPanel /></div>
+                <div className="shrink-0 rounded-xl overflow-hidden glass-chrome relative z-[6]" style={{ height: 160 }}>
+                  <Suspense fallback={<PanelFallback />}><ProblemsPanel /></Suspense>
+                </div>
               )}
               {isDebugOpen && (
-                <div className="shrink-0 rounded-xl overflow-hidden glass-chrome relative z-[6]" style={{ height: 200 }}><DebugPanel /></div>
+                <div className="shrink-0 rounded-xl overflow-hidden glass-chrome relative z-[6]" style={{ height: 200 }}>
+                  <Suspense fallback={<PanelFallback />}><DebugPanel /></Suspense>
+                </div>
               )}
               {isTerminalVisible && (
-                <div style={{ height: isCompact ? Math.min(terminalHeight, 180) : Math.min(terminalHeight, windowWidth < 800 ? 200 : 500) }} className="rounded-xl overflow-hidden glass-chrome shrink-0 relative z-[6]"><TerminalPanel rootPath={rootPath} /></div>
+                <div style={{ height: isCompact ? Math.min(terminalHeight, 180) : Math.min(terminalHeight, windowWidth < 800 ? 200 : 500) }} className="rounded-xl overflow-hidden glass-chrome shrink-0 relative z-[6]">
+                  <Suspense fallback={<PanelFallback />}><TerminalPanel rootPath={rootPath} /></Suspense>
+                </div>
               )}
             </div>
           </div>
@@ -360,19 +404,23 @@ export default function MainLayout() {
           {/* 「一人公司」整窗覆盖层：盖在工作区上方，工作区保持挂载 */}
           {isOfficeShown && (
             <div className="absolute inset-0 rounded-xl overflow-hidden glass-chrome z-10">
-              <OfficeView />
+              <Suspense fallback={<PanelFallback />}><OfficeView /></Suspense>
             </div>
           )}
         </div>
       </div>
       <StatusBar />
-      {isSettingsOpen && <SettingsModal />}
-      {isCommandPaletteOpen && <CommandPalette />}
-      {isQuickOpenOpen && rootPath && <QuickOpen rootPath={rootPath} />}
-      {isRecentFilesOpen && <RecentFilesModal />}
+      {isSettingsOpen && <Suspense fallback={null}><SettingsModal /></Suspense>}
+      {isCommandPaletteOpen && <Suspense fallback={null}><CommandPalette /></Suspense>}
+      {isQuickOpenOpen && rootPath && <Suspense fallback={null}><QuickOpen rootPath={rootPath} /></Suspense>}
+      {isRecentFilesOpen && <Suspense fallback={null}><RecentFilesModal /></Suspense>}
       {contextMenu && <ContextMenu />}
-      {isSkillRegistryOpen && <SkillRegistryModal />}
-      {isMemoryManagerOpen && <MemoryModal onClose={closeMemoryManager} currentProjectPath={currentProjectPath} />}
+      {isSkillRegistryOpen && <Suspense fallback={null}><SkillRegistryModal /></Suspense>}
+      {isMemoryManagerOpen && (
+        <Suspense fallback={null}>
+          <MemoryModal onClose={closeMemoryManager} currentProjectPath={currentProjectPath} />
+        </Suspense>
+      )}
       <NotificationToasts />
       <UnsavedDialog />
       <UpdateDialog />

@@ -12,6 +12,9 @@ export default defineConfig({
         external: ['better-sqlite3', 'node-pty'],
         input: {
           main: resolve(__dirname, 'electron/main.ts'),
+          // Chat-history SQLite hot path (message hydration + session writes)
+          // runs on this worker thread; see electron/services/sqlite-worker.ts.
+          'sqlite-worker': resolve(__dirname, 'electron/services/sqlite-worker.ts'),
         },
       },
     },

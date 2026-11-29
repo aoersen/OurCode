@@ -35,7 +35,7 @@ const mockApi = {
 }
 vi.stubGlobal('window', { electronAPI: mockApi })
 
-import { useChatStore, reconcileInterruptedRuns, stopGitBranchPolling, trimHistoryForContext, compactToolResults, compactToolCallArgs, compactStoredToolCallArgs, estimateRequestViewHistoryTokens, buildWorkerHandoff, workerDispatchCapReached, sanitizeToolPairing, generateSessionTitle, generateAiSessionTitle, estimateSessionHistoryTokens, estimateRequestMessageTokens, estimateContextTokens, DEFAULT_SESSION_TITLE, OFFICE_TOOL_RESULT_COMPACT, normalizeTodos, sessionLastUserActivity, isGhostSession, parseToolArguments, normalizeAskQuestionArgs, toolCallSignature, repeatCallVerdict, pruneRepeatState, noteRepeatResult, buildRepeatReminder, toRequestImages, pruneSupersededErrors, MCP_AND_SKILLS_GUIDELINES } from '@/stores/chatStore'
+import { useChatStore, reconcileInterruptedRuns, stopGitBranchPolling, trimHistoryForContext, compactToolResults, compactToolCallArgs, compactStoredToolCallArgs, estimateRequestViewHistoryTokens, buildWorkerHandoff, workerDispatchCapReached, sanitizeToolPairing, backfillRequestToolCallIds, generateSessionTitle, generateAiSessionTitle, estimateSessionHistoryTokens, estimateRequestMessageTokens, estimateContextTokens, DEFAULT_SESSION_TITLE, OFFICE_TOOL_RESULT_COMPACT, normalizeTodos, sessionLastUserActivity, isGhostSession, parseToolArguments, normalizeAskQuestionArgs, toolCallSignature, repeatCallVerdict, pruneRepeatState, noteRepeatResult, buildRepeatReminder, toRequestImages, pruneSupersededErrors, MCP_AND_SKILLS_GUIDELINES } from '@/stores/chatStore'
 import type { ChatMessage, MessageAttachment, ApiConfigGroup } from '@/types'
 import { useUIStore } from '@/stores/uiStore'
 import { useConfigStore } from '@/stores/configStore'
@@ -109,6 +109,13 @@ describe('chatStore message management', () => {
     expect(msg.ttftMs).toBe(120)
     expect(msg.requestTokensIn).toBe(100)
     expect(msg.requestTokensOut).toBe(20)
+  })
+
+  it('addMessage keeps toolCallId so a rebuilt request can pair tool results', () => {
+    makeSession()
+    useChatStore.getState().addMessage('s1', { role: 'tool', content: 'result', toolCallId: 'c1' })
+    const msg = useChatStore.getState().getActiveSession()!.messages[0]
+    expect(msg.toolCallId).toBe('c1')
   })
 
   it('appendToolResult persists per-tool timing on the assistant message', () => {
@@ -264,11 +271,11 @@ describe('chatStore message management', () => {
     expect(s.configGroupId).toBe('cfg-longcat')
   })
 
-  it('exportSession markdown renders roles and content', () => {
+  it('exportSession markdown renders roles and content', async () => {
     makeSession()
     addUser('s1', '你好')
     addAssistant('s1', '世界')
-    const md = useChatStore.getState().exportSession('s1', 'markdown')
+    const md = await useChatStore.getState().exportSession('s1', 'markdown')
     expect(md).toContain('你')
     expect(md).toContain('世界')
     expect(md).toContain('用户') // role markers
@@ -928,6 +935,36 @@ describe('chatStore sanitizeToolPairing', () => {
     ]
     const result = sanitizeToolPairing(messages)
     expect(result[1].toolCalls).toBeUndefined()
+  })
+
+  it('re-pairs tool rows that lost their id instead of dropping the whole history', () => {
+    // Stored sessions from older builds (and sessions that stayed in memory
+    // without passing the SQLite load backfill) have tool rows without ids.
+    // Without the repair, sanitize deletes every result and strips the
+    // assistant toolCalls — the next turn silently sends a tiny context.
+    const messages = [
+      { role: 'user' as const, content: 'q' },
+      asst('', ['c1', 'c2']),
+      { role: 'tool' as const, content: 'result 1' },
+      { role: 'tool' as const, content: 'result 2' },
+      asst('answer'),
+    ]
+    const result = sanitizeToolPairing(backfillRequestToolCallIds(messages))
+    const tools = result.filter((m) => m.role === 'tool')
+    expect(tools.map((m) => m.toolCallId)).toEqual(['c1', 'c2'])
+    expect(result[1].toolCalls).toHaveLength(2)
+  })
+
+  it('re-pairing is idempotent and keeps ids already present', () => {
+    const messages = [
+      asst('', ['c1']),
+      tool('c1'),
+      asst('', ['c2']),
+      { role: 'tool' as const, content: 'result 2' },
+    ]
+    const once = backfillRequestToolCallIds(messages)
+    expect(once[3].toolCallId).toBe('c2')
+    expect(backfillRequestToolCallIds(once)).toEqual(once)
   })
 })
 
@@ -1977,11 +2014,12 @@ describe('vision input: attachments → request images', () => {
     const first = mockApi.saveSession.mock.calls[0][0]
     expect(first.messages[0].attachments[0].dataBase64).toBe('iVBORw0KGgo=')
 
-    // Every agent round re-saves the whole session; a multi-hundred-KB base64
-    // must not ride along each time (the main process keeps its own copy).
+    // Saves are incremental now: an unchanged message is not shipped at all on
+    // the next save (the main process keeps its own copy), so the base64 can
+    // never ride along repeatedly.
     await useChatStore.getState().saveSession(sessionId)
     const second = mockApi.saveSession.mock.calls[1][0]
-    expect(second.messages[0].attachments).toBeUndefined()
+    expect(second.messages).toHaveLength(0)
   })
 })
 

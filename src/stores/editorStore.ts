@@ -1,5 +1,6 @@
 import { create } from 'zustand'
-import { monaco, ensureLanguageService } from '@/editor/monacoSetup'
+import { loadMonacoModule } from '@/editor/monacoRuntime'
+import type * as MonacoTypes from 'monaco-editor'
 import { useRecentFilesStore } from '@/stores/recentFilesStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useUnsavedStore } from '@/stores/unsavedStore'
@@ -13,10 +14,8 @@ import {
   registerLoader,
   appendText,
   setModelEol,
-  setModelLanguage,
   yieldToEventLoop,
   waitForLoad,
-  fileUri,
 } from '@/editor/modelRegistry'
 import type { FileStreamChunk } from '@shared/types'
 
@@ -295,7 +294,7 @@ let lastSessionSnapshot = ''
  * dramatically faster and less memory-fragmented than thousands of incremental
  * appends. This is the same strategy as VS Code.
  */
-async function streamFileIntoModel(path: string, model: monaco.editor.ITextModel): Promise<void> {
+async function streamFileIntoModel(path: string, model: MonacoTypes.editor.ITextModel): Promise<void> {
   let streamId: number | null = null
   try {
     const stream = await window.electronAPI.openFileStream(path)
@@ -317,7 +316,10 @@ async function streamFileIntoModel(path: string, model: monaco.editor.ITextModel
     // model language now (it was created before the size was known).
     const plainText = stream.totalBytes > PLAINTEXT_THRESHOLD_BYTES
     if (plainText) {
-      setModelLanguage(model, 'plaintext')
+      // The editor is already mounted (this loader runs from EditorContainer),
+      // so the runtime is resident — await only guards the first-load race.
+      const { monaco } = await loadMonacoModule()
+      monaco.editor.setModelLanguage(model, 'plaintext')
     }
     const lineEnding = stream.chunk.includes('\r\n') ? 'crlf' : 'lf'
     useEditorStore.setState((s) => ({
@@ -414,7 +416,7 @@ async function streamFileIntoModel(path: string, model: monaco.editor.ITextModel
  */
 async function streamSaveModel(
   path: string,
-  model: monaco.editor.ITextModel,
+  model: MonacoTypes.editor.ITextModel,
   encoding: string,
   hasBom: boolean | undefined,
 ): Promise<void> {
@@ -1025,6 +1027,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const language = state.getLanguageByPath(filePath)
 
     // Register the lazy language service (e.g. TypeScript) before the model
+    const { monaco, ensureLanguageService } = await loadMonacoModule()
     await ensureLanguageService(language)
 
     // If already open, just refresh the live model and mark dirty
@@ -1045,7 +1048,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (model) {
       model.setValue(content)
     } else {
-      const uri = fileUri(filePath)
+      const uri = monaco.Uri.file(filePath)
       model = monaco.editor.createModel(content, language, uri)
       registerModel(filePath, model)
     }

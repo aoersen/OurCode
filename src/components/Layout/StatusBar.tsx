@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { useEditorStore } from '@/stores/editorStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useContextUsage } from '@/hooks/useContextUsage'
@@ -27,11 +28,25 @@ export default function StatusBar() {
   // churn or on cursor moves.
   const activeFileEncoding = useEditorStore((s) => s.openFiles.find((f) => f.path === s.activeFilePath)?.encoding)
   const activeFileLineEnding = useEditorStore((s) => s.openFiles.find((f) => f.path === s.activeFilePath)?.lineEnding)
-  // Derived session/group selectors return the OBJECT (stable reference unless
-  // that session/group changes). The previous `s.getActiveSession()` selector
-  // returned the bare FUNCTION reference (never re-renders AND never re-reads),
-  // so `activeSession.messages.reduce(...)` below hit undefined at runtime.
-  const activeSession = useChatStore((s) => (s.activeSessionId ? s.sessions.find((x) => x.id === s.activeSessionId) ?? null : null))
+  // Primitive projection instead of the session object: the object is replaced
+  // on every message/tool-result append, which re-rendered the whole status bar
+  // (and re-ran its formatting) dozens of times per agent turn.
+  const {
+    projectPath: activeSessionProjectPath,
+    model: activeSessionModel,
+    configGroupId: activeSessionConfigGroupId,
+  } = useChatStore(
+    useShallow((s) => {
+      const session = s.activeSessionId
+        ? s.sessions.find((x) => x.id === s.activeSessionId) ?? null
+        : null
+      return {
+        projectPath: session?.projectPath,
+        model: session?.model,
+        configGroupId: session?.configGroupId,
+      }
+    }),
+  )
   const models = useConfigStore((s) => s.models)
   const configGroups = useConfigStore((s) => s.configGroups)
   const activeConfigGroupId = useConfigStore((s) => s.activeConfigGroupId)
@@ -45,7 +60,7 @@ export default function StatusBar() {
   const storeRootPath = useUIStore((s) => s.rootPath)
   // Git state follows the CURRENT project (the active session's bound project)
   // — the browsed folder only counts while no session exists yet.
-  const gitRoot = activeSession?.projectPath ?? storeRootPath
+  const gitRoot = activeSessionProjectPath ?? storeRootPath
   const t = useI18n()
 
   const [gitBranch, setGitBranch] = useState<string | null>(null)
@@ -167,9 +182,9 @@ export default function StatusBar() {
   // group can diverge from it (startup restore, manual group switch), which
   // made the indicator show nothing while a model was actually in use.
   const sessionGroup = useConfigStore((s) =>
-    activeSession ? s.configGroups.find((g) => g.id === activeSession.configGroupId) : undefined
+    activeSessionConfigGroupId ? s.configGroups.find((g) => g.id === activeSessionConfigGroupId) : undefined
   )
-  const model = activeSession?.model || sessionGroup?.defaultModel || activeConfigGroup?.defaultModel || ''
+  const model = activeSessionModel || sessionGroup?.defaultModel || activeConfigGroup?.defaultModel || ''
   const modelInfo = models.find((m) => m.id === model)
   // Hand-configured ids (relay aliases like `grok/auto`) may not be in the
   // provider's list — keep the current selection visible as a row.
@@ -472,7 +487,7 @@ export default function StatusBar() {
                           // 弹窗展示的是「当前激活提供商」的模型列表：选中时把会话一并
                           // 绑定到该提供商。此前用 session.configGroupId 会导致把 A 家的
                           // 模型 ID 留在 B 家会话上（仍用旧 key 请求 → 401）。
-                          const gid = activeConfigGroupId || activeSession?.configGroupId
+                          const gid = activeConfigGroupId || activeSessionConfigGroupId
                           if (gid) {
                             setLastModelForGroup(gid, m.id)
                             if (sid) useChatStore.getState().updateSessionModel(sid, m.id, gid)

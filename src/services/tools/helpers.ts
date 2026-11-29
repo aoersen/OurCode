@@ -258,15 +258,51 @@ export async function searchFiles(rootPath: string, pattern: string): Promise<st
   return results.filter((p) => !isIgnoredPath(p)).slice(0, 50).join('\n')
 }
 
-/** Search text content in files (literal substring by default; regex when useRegex) */
-export async function searchInFiles(rootPath: string, query: string, filePattern?: string, useRegex = false): Promise<string> {
+export interface SearchInFilesParams {
+  filePattern?: string
+  regex?: boolean
+  mode?: 'files' | 'content'
+  /** 默认跳过 .gitignore 命中的文件；true 时也搜构建产物 / 依赖目录。 */
+  includeIgnored?: boolean
+}
+
+/**
+ * Search text content in files (literal substring by default; regex when opts.regex).
+ *
+ * `mode` 控制输出形态，和 ripgrep 后端保持一致：
+ *  - 'files'（默认）：每个文件一行「路径 + 命中数」。定位符号/文件足够用，
+ *    结果体量比逐行输出小一个数量级（省 token，也少一次跨 IPC 的大数组）。
+ *  - 'content'：匹配行 + 行号，需要看具体上下文时由模型显式请求。
+ */
+export async function searchInFiles(
+  rootPath: string,
+  query: string,
+  opts: SearchInFilesParams = {},
+): Promise<string> {
   await ensureIgnoreLoaded()
-  const options: any = { caseSensitive: false }
-  if (useRegex) options.regex = true
-  if (filePattern) options.filePattern = filePattern
+  const mode = opts.mode === 'content' ? 'content' : 'files'
+  const maxResults = mode === 'files' ? 100 : 50
+  const options: any = {
+    caseSensitive: false,
+    mode,
+    maxResults,
+    includeIgnored: opts.includeIgnored === true,
+  }
+  if (opts.regex) options.regex = true
+  if (opts.filePattern) options.filePattern = opts.filePattern
   const results: any[] = await window.electronAPI.searchInFiles(rootPath, query, options)
-  if (!results || results.length === 0) return 'No matches found'
-  return results.filter((r) => !isIgnoredPath(r.filePath)).slice(0, 50).map((r: any) => `${r.filePath}:${r.lineNumber}: ${r.lineContent}`).join('\n')
+  const visible = (results || []).filter((r) => !isIgnoredPath(r.filePath))
+  if (visible.length === 0) return 'No matches found'
+  if (mode === 'files') {
+    return visible
+      .slice(0, maxResults)
+      .map((r: any) => `${r.filePath} (${r.matchCount ?? 1} matches)`)
+      .join('\n')
+  }
+  return visible
+    .slice(0, maxResults)
+    .map((r: any) => `${r.filePath}:${r.lineNumber}: ${r.lineContent}`)
+    .join('\n')
 }
 
 /** Write content to a file */

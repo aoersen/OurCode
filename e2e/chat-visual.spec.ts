@@ -242,8 +242,8 @@ test('聊天区视觉截图（极简纯净版）', async () => {
     })
     expect(focusBoxBorder).toBe('rgb(0, 88, 188)')
 
-    // 展开「思考与执行过程」块再截一张 + 验证工具 chip 样式
-    const toggle = win.getByText('思考与执行过程').first()
+    // 展开「执行过程」时间线再截一张 + 验证工具 chip 样式
+    const toggle = win.getByText('执行过程').first()
     if (await toggle.isVisible().catch(() => false)) {
       await toggle.click()
       await win.waitForTimeout(600)

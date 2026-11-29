@@ -42,8 +42,8 @@ export function useSessionMenu() {
     }
   }
 
-  const handleExport = (sessionId: string, format: 'markdown' | 'json') => {
-    const content = exportSession(sessionId, format)
+  const handleExport = async (sessionId: string, format: 'markdown' | 'json') => {
+    const content = await exportSession(sessionId, format)
     const blob = new Blob([content], {
       type: format === 'markdown' ? 'text/markdown' : 'application/json',
     })

@@ -18,6 +18,7 @@ import * as chardet from 'chardet'
 import * as iconv from 'iconv-lite'
 import { Worker } from 'worker_threads'
 import { createRequire } from 'module'
+import { isGeneratedPath } from './generated-dirs'
 import { FileEntry, FileStat, FileStreamStart, FileStreamChunk } from '../../shared/types'
 
 // Resolve chardet's entry so the encoding-detection worker can load it by an
@@ -393,30 +394,43 @@ export class FileSystemService {
     }
     // Stat every entry in PARALLEL — a sequential await loop stalls for a
     // noticeable beat on directories with hundreds/thousands of files.
-    const result = await Promise.all(
-      entries.map(async (entry) => {
-        const fullPath = join(dirPath, entry.name)
-        const isHidden = entry.name.startsWith('.')
-        try {
-          const stats = await fsStat(fullPath)
-          return {
-            name: entry.name,
-            path: fullPath,
-            isDirectory: entry.isDirectory(),
-            isHidden,
-            size: entry.isFile() ? stats.size : undefined,
-            modifiedAt: stats.mtimeMs,
+    //
+    // …but BOUNDED: one `Promise.all` over a directory with tens of thousands
+    // of entries queues that many fs jobs on libuv's threadpool (4 threads by
+    // default). Every other main-process fs operation — IPC handlers, editor
+    // reads, the chokidar watcher — then waits behind that queue, which shows
+    // up as the whole window freezing. Chunking keeps the pool busy without
+    // drowning it.
+    const LIST_STAT_CONCURRENCY = 32
+    const result: FileEntry[] = []
+    for (let i = 0; i < entries.length; i += LIST_STAT_CONCURRENCY) {
+      const chunk = entries.slice(i, i + LIST_STAT_CONCURRENCY)
+      const stats = await Promise.all(
+        chunk.map(async (entry) => {
+          const fullPath = join(dirPath, entry.name)
+          const isHidden = entry.name.startsWith('.')
+          try {
+            const info = await fsStat(fullPath)
+            return {
+              name: entry.name,
+              path: fullPath,
+              isDirectory: entry.isDirectory(),
+              isHidden,
+              size: entry.isFile() ? info.size : undefined,
+              modifiedAt: info.mtimeMs,
+            }
+          } catch {
+            return {
+              name: entry.name,
+              path: fullPath,
+              isDirectory: entry.isDirectory(),
+              isHidden,
+            }
           }
-        } catch {
-          return {
-            name: entry.name,
-            path: fullPath,
-            isDirectory: entry.isDirectory(),
-            isHidden,
-          }
-        }
-      }),
-    )
+        }),
+      )
+      result.push(...stats)
+    }
 
     // Sort: directories first, then by name
     return result.sort((a, b) => {
@@ -484,17 +498,13 @@ export class FileSystemService {
     // builds. The file tree still lists these directories (listDir is separate);
     // only change events for them are dropped.
     //
-    // Build/output dirs (dist / build / out / coverage / release*) are included
-    // for the same reason: running a build emits hundreds/thousands of change
-    // events, which would otherwise spam the renderer with fs:fileChanged IPC
-    // and force a full file-tree refresh. This list is kept in sync with
-    // main.ts's DEFAULT_EXCLUDE_FOLDERS so the watcher and the search index
-    // agree on what is machine-generated (search index also excludes .next /
-    // .nuxt / .output / coverage, which are harmless here).
-    const HEAVY_WATCH_DIRS = /(^|[/\\])(node_modules|\.git|\.hg|\.svn|\.idea|\.vscode|\.cache|__pycache__|dist|build|out|coverage|\.next|\.nuxt|\.output|release(?:-[^/\\]+)?)([/\\]|$)/
-
+    // Suffixed output dirs (out_749, dist_v2, build-1 …) matter as much as the
+    // bare names: Cocos / Unity / UE projects put whole build trees there, and
+    // crawling one of them occupies libuv's fs threadpool long enough to freeze
+    // every other main-process fs IPC. The shared predicate is what the code
+    // index uses too, so both agree on what counts as generated.
     const watcher = watch(dirPath, {
-      ignored: (p: string) => /(^|[/\\])\../.test(p) || HEAVY_WATCH_DIRS.test(p),
+      ignored: (p: string) => /(^|[/\\])\../.test(p) || isGeneratedPath(p),
       persistent: true,
       ignoreInitial: true,
       depth: 10,

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { retrieveRelevantContext } from '../services/tools/context'
+import { retrieveRelevantContext, hasExplicitReference } from '../services/tools/context'
 
 // Skill discovery touches the real filesystem; retrieval tests don't need it.
 vi.mock('@/services/skills/skillManager', async (importOriginal) => ({
@@ -65,5 +65,50 @@ describe('retrieved_context binary filtering', () => {
 
     expect(text).toContain('E:/proj3/notes.ts')
     expect(text).toContain('const answer = 42')
+  })
+})
+
+describe('auto retrieval trigger', () => {
+  function stubSpySearch() {
+    const searchFiles = vi.fn(async () => [] as string[])
+    const searchInFiles = vi.fn(async () => [] as any[])
+    vi.stubGlobal('window', {
+      electronAPI: {
+        searchFiles,
+        searchInFiles,
+        readFile: async () => ({ content: '' }),
+      },
+    })
+    return { searchFiles, searchInFiles }
+  }
+
+  it('does not scan the project for plain prose', async () => {
+    const { searchFiles, searchInFiles } = stubSpySearch()
+
+    const text = await retrieveRelevantContext('why is the search slow?', [], 'E:/proj4')
+
+    expect(text).toBe('')
+    expect(searchFiles).not.toHaveBeenCalled()
+    expect(searchInFiles).not.toHaveBeenCalled()
+  })
+
+  it('still scans on code-like references', async () => {
+    const { searchFiles, searchInFiles } = stubSpySearch()
+
+    await retrieveRelevantContext('看下 processView 的实现', [], 'E:/proj5')
+
+    expect(searchFiles).toHaveBeenCalledTimes(1)
+    expect(searchInFiles).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('hasExplicitReference', () => {
+  it('only reacts to code-like references', () => {
+    expect(hasExplicitReference('继续优化一下')).toBe(false)
+    expect(hasExplicitReference('why is the search slow?')).toBe(false)
+    expect(hasExplicitReference('update the API docs')).toBe(false)
+    expect(hasExplicitReference('看下 processView')).toBe(true)
+    expect(hasExplicitReference('check search_in_files')).toBe(true)
+    expect(hasExplicitReference('check src/main.ts')).toBe(true)
   })
 })

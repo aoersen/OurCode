@@ -1,4 +1,4 @@
-import { monaco } from '@/editor/monacoSetup'
+import type * as MonacoTypes from 'monaco-editor'
 
 /**
  * Registry of the live Monaco models for open files.
@@ -13,10 +13,16 @@ import { monaco } from '@/editor/monacoSetup'
  * path with an async loader that the editor runs once it has created the model,
  * and `appendText` appends decoded chunks without touching the undo stack
  * (programmatic `applyEdits` is not undoable — verified empirically).
+ *
+ * NOTE: this module deliberately has NO runtime import of Monaco. It is part
+ * of the startup graph (editorStore imports it for tab/save bookkeeping), and
+ * a static Monaco import here used to drag the whole editor into the first
+ * paint. Only type imports and model methods are used; everything that needs
+ * the editor runtime is awaited through `monacoRuntime`.
  */
-const models = new Map<string, monaco.editor.ITextModel>()
+const models = new Map<string, MonacoTypes.editor.ITextModel>()
 
-export function registerModel(path: string, model: monaco.editor.ITextModel): void {
+export function registerModel(path: string, model: MonacoTypes.editor.ITextModel): void {
   models.set(path, model)
 }
 
@@ -24,21 +30,8 @@ export function unregisterModel(path: string): void {
   models.delete(path)
 }
 
-export function getModel(path: string): monaco.editor.ITextModel | undefined {
+export function getModel(path: string): MonacoTypes.editor.ITextModel | undefined {
   return models.get(path)
-}
-
-/**
- * Build a `file://` URI for an absolute path. The naive `file:///${path}` form
- * breaks for paths that already start with a slash — `/untitled/…` buffers and
- * POSIX paths like `/home/user/a.ts` become `file:////…`, which Monaco's Uri
- * rejects ("path cannot begin with two slash characters"), so the editor model
- * is never created and the file can't be opened or edited. Stripping the
- * leading slashes keeps Windows paths (`E:\proj\src\a.ts`) byte-identical
- * while fixing the slash-prefixed forms.
- */
-export function fileUri(path: string): monaco.Uri {
-  return monaco.Uri.parse(`file:///${path.replace(/^\/+/, '')}`)
 }
 
 /** All registered paths (used to dispose models of closed files). */
@@ -57,7 +50,7 @@ export function getFileContent(path: string, fallback?: string): string {
 
 // --- Streaming loaders -------------------------------------------------------
 
-type StreamLoader = (model: monaco.editor.ITextModel) => Promise<void>
+type StreamLoader = (model: MonacoTypes.editor.ITextModel) => Promise<void>
 
 const loaders = new Map<string, StreamLoader>()
 const loading = new Map<string, Promise<void>>()
@@ -88,28 +81,39 @@ export function waitForLoad(path: string): Promise<void> | undefined {
   return loading.get(path)
 }
 
-/** Append decoded text at the end of a model (streaming load; not undoable). */
-export function appendText(model: monaco.editor.ITextModel, text: string): void {
+/**
+ * Append decoded text at the end of a model (streaming load; not undoable).
+ * Uses a plain IRange literal instead of `new monaco.Range(...)` so this module
+ * stays free of the Monaco runtime.
+ */
+export function appendText(model: MonacoTypes.editor.ITextModel, text: string): void {
   if (!text) return
   const lastLine = model.getLineCount()
   const lastColumn = model.getLineMaxColumn(lastLine)
   model.applyEdits([
-    { range: new monaco.Range(lastLine, lastColumn, lastLine, lastColumn), text },
+    {
+      range: {
+        startLineNumber: lastLine,
+        startColumn: lastColumn,
+        endLineNumber: lastLine,
+        endColumn: lastColumn,
+      },
+      text,
+    },
   ])
 }
 
-/** Match the model's EOL to the file's so streaming appends round-trip exactly. */
-export function setModelEol(model: monaco.editor.ITextModel, lineEnding: 'lf' | 'crlf'): void {
-  model.setEOL(lineEnding === 'crlf' ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF)
-}
-
 /**
- * Switch a model's language. Used when a large file turns out to need plain-text
- * mode: the model is created before the file size is known, so the loader
- * downgrades the language once it is.
+ * Monaco's `EndOfLineSequence` enum values (LF = 0, CRLF = 1). Numeric values
+ * are used here for the same reason as the plain range above — importing the
+ * enum would pull the Monaco runtime module into the startup graph.
  */
-export function setModelLanguage(model: monaco.editor.ITextModel, languageId: string): void {
-  monaco.editor.setModelLanguage(model, languageId)
+const EOL_LF = 0
+const EOL_CRLF = 1
+
+/** Match the model's EOL to the file's so streaming appends round-trip exactly. */
+export function setModelEol(model: MonacoTypes.editor.ITextModel, lineEnding: 'lf' | 'crlf'): void {
+  model.setEOL(lineEnding === 'crlf' ? EOL_CRLF : EOL_LF)
 }
 
 /** Yield to the event loop so the UI can paint between streamed chunks. */

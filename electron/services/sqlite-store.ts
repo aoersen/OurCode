@@ -65,11 +65,52 @@ export function backfillMessageToolCallIds<T extends ToolPairingMessage>(message
   return messages
 }
 
+/** Map one `chat_messages` row to the renderer's ChatMessage shape. Shared by
+ *  the session list (legacy/full load) and the per-session lazy hydration path
+ *  so both produce byte-identical objects. */
+function mapMessageRow(msg: any): ChatMessage {
+  const toolResults = parseJsonField<ChatMessage['toolResults']>(msg.tool_results, undefined)
+  const toolCalls = parseJsonField<ChatMessage['toolCalls']>(msg.tool_calls, undefined)
+  const attachments = parseJsonField<ChatMessage['attachments']>(
+    msg.attachments ? msg.attachments : '', undefined,
+  )
+  return {
+    id: msg.id,
+    role: msg.role,
+    content: msg.content,
+    sortOrder: msg.sort_order,
+    contextFiles: parseJsonField<string[]>(msg.context_files, []),
+    tokenCount: msg.token_count,
+    attachments: attachments?.length ? attachments : undefined,
+    thinking: msg.thinking ? msg.thinking : undefined,
+    editedAt: msg.edited_at || undefined,
+    toolCalls: toolCalls?.length ? toolCalls : undefined,
+    toolResults: toolResults?.length ? toolResults : undefined,
+    toolCallId: msg.tool_call_id || (toolResults?.[0]?.toolCallId) || undefined,
+    requestStartedAt: msg.request_started_at || undefined,
+    requestDurationMs: msg.request_duration_ms || undefined,
+    ttftMs: msg.ttft_ms || undefined,
+    requestTokensIn: msg.request_tokens_in || undefined,
+    requestTokensOut: msg.request_tokens_out || undefined,
+    createdAt: msg.created_at,
+  }
+}
+
+export interface SQLiteStoreOptions {
+  /** The worker thread opens the DB after the main process has already run the
+   *  schema setup/migrations — re-running them from a second connection would
+   *  race the ALTER TABLE/data migrations. */
+  skipMigrations?: boolean
+  /** SQLite lock wait for the second connection (the main thread also writes
+   *  config/usage/checkpoints while the worker persists chat messages). */
+  busyTimeoutMs?: number
+}
+
 export class SQLiteStore {
   private db: Database.Database
   private crypto: CryptoService
 
-  constructor(userDataPath: string) {
+  constructor(userDataPath: string, opts: SQLiteStoreOptions = {}) {
     const dbDir = join(userDataPath, 'data')
     if (!existsSync(dbDir)) {
       mkdirSync(dbDir, { recursive: true })
@@ -77,14 +118,19 @@ export class SQLiteStore {
 
     const dbPath = join(dbDir, 'ourcode.db')
     this.db = new Database(dbPath)
+    // Two connections (main + chat worker) can briefly write different tables;
+    // wait for the other writer instead of throwing SQLITE_BUSY.
+    this.db.pragma(`busy_timeout = ${Math.max(0, opts.busyTimeoutMs ?? 5000)}`)
     // WAL: better concurrency for the frequent session saves (agent runs write
     // on every round / tool result) and lighter write amplification than the
     // default rollback journal.
     this.db.pragma('journal_mode = WAL')
     this.crypto = new CryptoService()
 
-    this.initTables()
-    this.migrateTables()
+    if (!opts.skipMigrations) {
+      this.initTables()
+      this.migrateTables()
+    }
   }
 
   getCrypto(): CryptoService {
@@ -594,30 +640,47 @@ export class SQLiteStore {
   }
 
   // Chat Sessions
-  getSessions(mode?: 'main' | 'office' | 'claw'): ChatSession[] {
+  getSessions(
+    mode?: 'main' | 'office' | 'claw',
+    opts?: { withMessages?: boolean },
+  ): ChatSession[] {
+    // `withMessages: false` returns list-only sessions (messages: []) plus a
+    // message_count column — startup no longer parses every historical tool
+    // result, and bodies are hydrated per activated session via
+    // getSessionMessages. Default stays true for existing callers/tests.
+    const withMessages = opts?.withMessages !== false
+    const countColumn = '(SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count'
+    // Legacy rows (written before last_user_message_at existed) have 0 there.
+    // The renderer used to backfill the sort anchor from the loaded messages;
+    // with metadata-only lists that body is gone, so derive the same anchor in
+    // SQL (newest user message) to keep session ordering stable.
+    const lastUserTsColumn = `(SELECT MAX(m.created_at) FROM chat_messages m
+       WHERE m.session_id = s.id AND m.role = 'user') AS last_user_ts`
     // 一人公司与对话模式完全隔离:office 窗口只看到 mode='office' 的会话,
     // main 窗口只看到 mode='main' / 无模式(升级前的旧会话)的会话。
     // Claw 渠道会话（mode='claw'，来自微信/企业微信/QQ/飞书/Telegram）不进主
     // 界面：由 Claw 桥接单独按 mode='claw' 拉取。
     // 开公司不会把普通 agent 模式的对话带过来;反之 main 窗口也看不到公司会话。
     const sessions = !mode
-      ? (this.db.prepare('SELECT * FROM chat_sessions ORDER BY updated_at DESC').all() as any[])
+      ? (this.db.prepare(
+          `SELECT s.*, ${countColumn}, ${lastUserTsColumn} FROM chat_sessions s ORDER BY s.updated_at DESC`,
+        ).all() as any[])
       : mode === 'office'
         ? (this.db.prepare(
-            `SELECT * FROM chat_sessions
-               WHERE mode = 'office'
-               ORDER BY updated_at DESC`
+            `SELECT s.*, ${countColumn}, ${lastUserTsColumn} FROM chat_sessions s
+               WHERE s.mode = 'office'
+               ORDER BY s.updated_at DESC`,
           ).all() as any[])
         : mode === 'claw'
           ? (this.db.prepare(
-              `SELECT * FROM chat_sessions
-                 WHERE mode = 'claw'
-                 ORDER BY updated_at DESC`
+              `SELECT s.*, ${countColumn}, ${lastUserTsColumn} FROM chat_sessions s
+                 WHERE s.mode = 'claw'
+                 ORDER BY s.updated_at DESC`,
             ).all() as any[])
           : (this.db.prepare(
-              `SELECT * FROM chat_sessions
-                 WHERE mode = 'main' OR mode IS NULL OR mode = ''
-                 ORDER BY updated_at DESC`
+              `SELECT s.*, ${countColumn}, ${lastUserTsColumn} FROM chat_sessions s
+                 WHERE s.mode = 'main' OR s.mode IS NULL OR s.mode = ''
+                 ORDER BY s.updated_at DESC`,
             ).all() as any[])
 
     // Load only the messages of the sessions being returned. The old query read
@@ -629,15 +692,17 @@ export class SQLiteStore {
     // bind values, and a profile can accumulate more sessions than that.
     const sessionIds = sessions.map((s) => s.id)
     const allMessages: any[] = []
-    const MESSAGE_ID_BATCH = 500
-    for (let i = 0; i < sessionIds.length; i += MESSAGE_ID_BATCH) {
-      const batch = sessionIds.slice(i, i + MESSAGE_ID_BATCH)
-      const placeholders = batch.map(() => '?').join(',')
-      allMessages.push(
-        ...(this.db.prepare(
-          `SELECT * FROM chat_messages WHERE session_id IN (${placeholders}) ORDER BY session_id, sort_order ASC`
-        ).all(...batch) as any[])
-      )
+    if (withMessages) {
+      const MESSAGE_ID_BATCH = 500
+      for (let i = 0; i < sessionIds.length; i += MESSAGE_ID_BATCH) {
+        const batch = sessionIds.slice(i, i + MESSAGE_ID_BATCH)
+        const placeholders = batch.map(() => '?').join(',')
+        allMessages.push(
+          ...(this.db.prepare(
+            `SELECT * FROM chat_messages WHERE session_id IN (${placeholders}) ORDER BY session_id, sort_order ASC`
+          ).all(...batch) as any[])
+        )
+      }
     }
     const messagesBySession = new Map<string, any[]>()
     for (const msg of allMessages) {
@@ -691,33 +756,10 @@ export class SQLiteStore {
       model: session.model,
       modelParams: JSON.parse(session.model_params || '{}'),
       compactionInProgress: false,
-        messages: backfillMessageToolCallIds(messages.map(msg => {
-          const toolResults = parseJsonField<ChatMessage['toolResults']>(msg.tool_results, undefined)
-          const toolCalls = parseJsonField<ChatMessage['toolCalls']>(msg.tool_calls, undefined)
-          const attachments = parseJsonField<ChatMessage['attachments']>(
-            msg.attachments ? msg.attachments : '', undefined
-          )
-          return {
-            id: msg.id,
-            role: msg.role,
-            content: msg.content,
-            sortOrder: msg.sort_order,
-            contextFiles: parseJsonField<string[]>(msg.context_files, []),
-            tokenCount: msg.token_count,
-            attachments: attachments?.length ? attachments : undefined,
-            thinking: msg.thinking ? msg.thinking : undefined,
-            editedAt: msg.edited_at || undefined,
-            toolCalls: toolCalls?.length ? toolCalls : undefined,
-            toolResults: toolResults?.length ? toolResults : undefined,
-            toolCallId: msg.tool_call_id || (toolResults?.[0]?.toolCallId) || undefined,
-            requestStartedAt: msg.request_started_at || undefined,
-            requestDurationMs: msg.request_duration_ms || undefined,
-            ttftMs: msg.ttft_ms || undefined,
-            requestTokensIn: msg.request_tokens_in || undefined,
-            requestTokensOut: msg.request_tokens_out || undefined,
-            createdAt: msg.created_at,
-          }
-        })),        createdAt: session.created_at,
+        messages: withMessages ? backfillMessageToolCallIds(messages.map(mapMessageRow)) : [],
+        messageCount: session.message_count ?? messages.length,
+        messagesLoaded: withMessages,
+        createdAt: session.created_at,
         updatedAt: session.updated_at,
         activeBranchId: session.active_branch_id || undefined,
         branches: branches.length > 0 ? branches : undefined,
@@ -738,7 +780,12 @@ export class SQLiteStore {
         ) as ChatSession['projectEditMode'],
         // Sort anchor: last time the user sent a message. 0 = unset (renderer
         // backfills from messages / falls back to updatedAt).
-        lastUserMessageAt: session.last_user_message_at > 0 ? session.last_user_message_at : undefined,
+        lastUserMessageAt:
+          session.last_user_message_at > 0
+            ? session.last_user_message_at
+            : session.last_user_ts > 0
+              ? session.last_user_ts
+              : undefined,
         todos: parseJsonField<TodoItem[]>(session.todos, []),
         planContent: session.plan_content || undefined,
         planStatus: (session.plan_status || 'none') as 'none' | 'pending_approval' | 'approved' | 'canceled',
@@ -758,7 +805,19 @@ export class SQLiteStore {
     })
   }
 
-  saveSession(session: Omit<ChatSession, 'createdAt' | 'updatedAt'> & { id?: string }): ChatSession {
+  /** Hydrate one session's message bodies — the lazy-load pair of the
+   *  `withMessages: false` list query. */
+  getSessionMessages(sessionId: string): ChatMessage[] {
+    const rows = this.db.prepare(
+      'SELECT * FROM chat_messages WHERE session_id = ? ORDER BY sort_order ASC',
+    ).all(sessionId) as any[]
+    return backfillMessageToolCallIds(rows.map(mapMessageRow))
+  }
+
+  saveSession(
+    session: Omit<ChatSession, 'createdAt' | 'updatedAt'> & { id?: string },
+    opts?: { skipMessages?: boolean },
+  ): ChatSession {
     const id = session.id || uuidv4()
     const now = Date.now()
 
@@ -839,6 +898,17 @@ export class SQLiteStore {
       )
     }
 
+    // Metadata-only save (list-only session in the renderer): the message body
+    // was never hydrated, so touching chat_messages would wipe the history.
+    if (opts?.skipMessages === true) {
+      return {
+        ...session,
+        id,
+        createdAt: existing ? (this.db.prepare('SELECT created_at FROM chat_sessions WHERE id = ?').get(id) as any).created_at : now,
+        updatedAt: now,
+      }
+    }
+
     // Upsert messages in place instead of DELETE-all + re-INSERT-all. Agent runs
     // persist the whole session on every round / tool result; the old path
     // rewrote the entire message table each time (O(messages) DELETE + INSERT
@@ -872,42 +942,55 @@ export class SQLiteStore {
         ttft_ms = excluded.ttft_ms
     `)
 
-    const replaceMessages = this.db.transaction((messages: ChatMessage[]) => {
-      for (const msg of messages) {
-        upsertMsg.run(
-          msg.id,
-          id,
-          msg.role,
-          msg.content,
-          msg.sortOrder,
-          JSON.stringify(msg.contextFiles),
-          msg.tokenCount,
-          msg.thinking ? msg.thinking : '',
-          JSON.stringify(msg.toolCalls || []),
-          JSON.stringify(msg.toolResults || []),
-          msg.toolCallId || '',
-          msg.attachments?.length ? JSON.stringify(msg.attachments) : null,
-          msg.editedAt || 0,
-          msg.requestStartedAt || 0,
-          msg.requestDurationMs || 0,
-          msg.requestTokensIn || 0,
-          msg.requestTokensOut || 0,
-          msg.ttftMs || 0,
-          msg.createdAt
-        )
-      }
-      // Drop rows no longer present in the incoming list. Diffed in JS against
-      // the current rows so very long sessions don't hit SQLite's 999-parameter
-      // limit (a `NOT IN (...)` list of message ids would).
-      const kept = new Set(messages.map((m) => m.id))
-      const existingIds = this.db.prepare('SELECT id FROM chat_messages WHERE session_id = ?').all(id) as any[]
-      const delStmt = this.db.prepare('DELETE FROM chat_messages WHERE id = ?')
-      for (const row of existingIds) {
-        if (!kept.has(row.id)) delStmt.run(row.id)
-      }
-    })
+    const replaceMessages = this.db.transaction(
+      (messages: ChatMessage[], deletedMessageIds: string[] | null) => {
+        for (const msg of messages) {
+          upsertMsg.run(
+            msg.id,
+            id,
+            msg.role,
+            msg.content,
+            msg.sortOrder,
+            JSON.stringify(msg.contextFiles),
+            msg.tokenCount,
+            msg.thinking ? msg.thinking : '',
+            JSON.stringify(msg.toolCalls || []),
+            JSON.stringify(msg.toolResults || []),
+            msg.toolCallId || '',
+            msg.attachments?.length ? JSON.stringify(msg.attachments) : null,
+            msg.editedAt || 0,
+            msg.requestStartedAt || 0,
+            msg.requestDurationMs || 0,
+            msg.requestTokensIn || 0,
+            msg.requestTokensOut || 0,
+            msg.ttftMs || 0,
+            msg.createdAt
+          )
+        }
+        if (deletedMessageIds) {
+          // Incremental save: `messages` carries only rows that changed, so the
+          // full-table diff below must NOT run (it would delete the untouched
+          // history). The renderer sends the exact ids it removed instead.
+          const delStmt = this.db.prepare('DELETE FROM chat_messages WHERE id = ? AND session_id = ?')
+          for (const msgId of deletedMessageIds) delStmt.run(msgId, id)
+          return
+        }
+        // Legacy/full save: drop rows no longer present in the incoming list.
+        // Diffed in JS against the current rows so very long sessions don't hit
+        // SQLite's 999-parameter limit (a `NOT IN (...)` list of message ids).
+        const kept = new Set(messages.map((m) => m.id))
+        const existingIds = this.db.prepare('SELECT id FROM chat_messages WHERE session_id = ?').all(id) as any[]
+        const delStmt = this.db.prepare('DELETE FROM chat_messages WHERE id = ?')
+        for (const row of existingIds) {
+          if (!kept.has(row.id)) delStmt.run(row.id)
+        }
+      },
+    )
 
-    replaceMessages(session.messages)
+    const deletedMessageIds = Array.isArray((session as any).deletedMessageIds)
+      ? ((session as any).deletedMessageIds as string[])
+      : null
+    replaceMessages(session.messages, deletedMessageIds)
 
     return {
       ...session,
@@ -915,6 +998,11 @@ export class SQLiteStore {
       createdAt: existing ? (this.db.prepare('SELECT created_at FROM chat_sessions WHERE id = ?').get(id) as any).created_at : now,
       updatedAt: now,
     }
+  }
+
+  /** Metadata-only write for a list-only renderer session. */
+  saveSessionMeta(session: Omit<ChatSession, 'createdAt' | 'updatedAt'> & { id?: string }): ChatSession {
+    return this.saveSession(session, { skipMessages: true })
   }
 
   deleteSession(id: string): void {

@@ -3,7 +3,7 @@ import { useState, useEffect, useMemo } from 'react'
 import { useUIStore } from '@/stores/uiStore'
 import { useConfigStore, isConfigGroupEnabled, getLastModelForGroup, ConnectionStep, ConnectionTestResult } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
-import { useChatStore } from '@/stores/chatStore'
+import { useChatStore, sessionMessageCount } from '@/stores/chatStore'
 import { useShortcutStore, ShortcutPreset } from '@/stores/shortcutStore'
 import { useUpdateStore } from '@/stores/updateStore'
 import { ApiConfigGroup, ModelInfo, CustomModel, UserPreferences } from '@/types'
@@ -439,7 +439,7 @@ export default function SettingsModal() {
     if (previous && editingGroup.id && nextDefault && nextDefault !== previousDefault) {
       const chat = useChatStore.getState()
       for (const session of chat.sessions) {
-        if (session.configGroupId !== previous.id || session.messages.length > 0) continue
+        if (session.configGroupId !== previous.id || sessionMessageCount(session) > 0) continue
         const current = (session.model || '').trim()
         if (current && current !== previousDefault && current !== previousLast) continue
         chat.updateSessionModel(session.id, nextDefault, previous.id)

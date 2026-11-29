@@ -1,62 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { marked } from 'marked'
-import hljs from 'highlight.js/lib/core'
 import DOMPurify from 'dompurify'
 // Light code-block syntax (极简纯净版): chat code blocks are now light panels
 // in light mode; the dark theme restores github-dark colors via the
 // `:root.dark .code-block .hljs-*` rules in global.css.
 import 'highlight.js/styles/github.css'
-// Register only the languages this app actually renders (per-language modules
-// instead of the full ~190-language bundle). Anything else falls back to
-// plaintext in renderer.code below — a missing highlight is a visual degrade,
-// never an error.
-import bash from 'highlight.js/lib/languages/bash'
-import c from 'highlight.js/lib/languages/c'
-import cpp from 'highlight.js/lib/languages/cpp'
-import csharp from 'highlight.js/lib/languages/csharp'
-import css from 'highlight.js/lib/languages/css'
-import diff from 'highlight.js/lib/languages/diff'
-import dockerfile from 'highlight.js/lib/languages/dockerfile'
-import go from 'highlight.js/lib/languages/go'
-import graphql from 'highlight.js/lib/languages/graphql'
-import ini from 'highlight.js/lib/languages/ini'
-import java from 'highlight.js/lib/languages/java'
-import javascript from 'highlight.js/lib/languages/javascript'
-import json from 'highlight.js/lib/languages/json'
-import kotlin from 'highlight.js/lib/languages/kotlin'
-import less from 'highlight.js/lib/languages/less'
-import makefile from 'highlight.js/lib/languages/makefile'
-import markdown from 'highlight.js/lib/languages/markdown'
-import objectivec from 'highlight.js/lib/languages/objectivec'
-import perl from 'highlight.js/lib/languages/perl'
-import php from 'highlight.js/lib/languages/php'
-import properties from 'highlight.js/lib/languages/properties'
-import python from 'highlight.js/lib/languages/python'
-import ruby from 'highlight.js/lib/languages/ruby'
-import rust from 'highlight.js/lib/languages/rust'
-import scala from 'highlight.js/lib/languages/scala'
-import scss from 'highlight.js/lib/languages/scss'
-import shell from 'highlight.js/lib/languages/shell'
-import sql from 'highlight.js/lib/languages/sql'
-import swift from 'highlight.js/lib/languages/swift'
-import typescript from 'highlight.js/lib/languages/typescript'
-import vbnet from 'highlight.js/lib/languages/vbnet'
-import xml from 'highlight.js/lib/languages/xml'
-import yaml from 'highlight.js/lib/languages/yaml'
 import { t, getLocale } from '@/i18n'
-import { MATERIAL_PATHS } from './icons/materialPaths'
+import { escapeHtml, renderMarkdownToHtml, renderMarkdownToHtmlWithImageRewriter } from './markdownCore'
+import { renderMarkdownInWorker } from './markdownWorkerClient'
 
-const LANGUAGES: Array<[string, Parameters<typeof hljs.registerLanguage>[1]]> = [
-  ['bash', bash], ['c', c], ['cpp', cpp], ['csharp', csharp], ['css', css],
-  ['diff', diff], ['dockerfile', dockerfile], ['go', go], ['graphql', graphql],
-  ['ini', ini], ['java', java], ['javascript', javascript], ['json', json],
-  ['kotlin', kotlin], ['less', less], ['makefile', makefile], ['markdown', markdown],
-  ['objectivec', objectivec], ['perl', perl], ['php', php], ['properties', properties],
-  ['python', python], ['ruby', ruby], ['rust', rust], ['scala', scala], ['scss', scss],
-  ['shell', shell], ['sql', sql], ['swift', swift], ['typescript', typescript],
-  ['vbnet', vbnet], ['xml', xml], ['yaml', yaml],
-]
-for (const [name, def] of LANGUAGES) hljs.registerLanguage(name, def)
+/**
+ * Very large committed messages run marked + highlight.js in a worker: the
+ * synchronous pass blocks the UI thread for hundreds of ms (a single 100 KB
+ * code-heavy answer), while a short skeleton is imperceptible. Smaller
+ * messages keep the synchronous path — no worker startup, no async flash.
+ */
+const MARKDOWN_WORKER_MIN_CHARS = 48_000
 
 interface MarkdownRendererProps {
   content: string
@@ -66,70 +25,6 @@ interface MarkdownRendererProps {
   rewriteImageSrc?: (href: string) => string
 }
 
-const escapeHtml = (s: string): string => s
-  .replace(/&/g, '&amp;')
-  .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;')
-  .replace(/'/g, '&#39;')
-
-/** 连字图标字体的本地替代：把 Material Symbols 轮廓直接内联进 HTML 字符串，
-    离线/局域网部署时图标不会退化成 "content_copy" 这样的字面文本。 */
-const msIconSvg = (name: string): string =>
-  `<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" aria-hidden="true" focusable="false" data-icon="${name}"><path d="${MATERIAL_PATHS[name] ?? ''}"/></svg>`
-
-// Custom renderer
-const renderer = new marked.Renderer()
-
-// Override code block rendering using a generic approach
-// (accepts both the newer object form {text, lang} and the legacy (code, infostring) form)
-renderer.code = function (...args: any[]) {
-  const first = args[0]
-  const text = typeof first === 'object' ? first.text : first
-  const lang = typeof first === 'object' ? first.lang : args[1]
-  const language = lang && hljs.getLanguage(lang) ? lang : 'plaintext'
-  // 'plaintext' is not a registered highlight.js language (it's only an internal
-  // auto-detect marker), so hljs.highlight would throw for it. For absent or
-  // unknown fence languages, escape the raw text — a missing highlight is a
-  // visual degrade, never an error.
-  const highlighted = language === 'plaintext'
-    ? escapeHtml(text)
-    : hljs.highlight(text, { language }).value
-  // NOTE: no inline onclick here — blocked by CSP and an injection vector.
-  // Copy is handled via event delegation in the container (see useEffect below).
-  // mockup「代码块」头部：语言徽章 + 纯图标复制按钮（本地内联 SVG，不再依赖连字图标字体）。
-  return `<div class="code-block"><div class="code-header"><span class="code-lang">${language}</span><button class="copy-btn" data-copy title="${t('common.copy')}" aria-label="${t('common.copy')}">${msIconSvg('content_copy')}</button></div><pre><code class="hljs language-${language}">${highlighted}</code></pre></div>`
-}
-
-/**
- * A per-call renderer that rewrites relative image hrefs (file preview). The
- * shared chat renderer stays untouched — chat has no file context to resolve
- * against, and its global config must not change per-instance.
- */
-function buildImageRewriterRenderer(resolveHref: (href: string) => string): InstanceType<typeof marked.Renderer> {
-  const r = new marked.Renderer()
-  // Preserve the code-block override (header + copy button) from the shared renderer
-  r.code = renderer.code
-  // Accepts both the newer object form {href, title, text} and the legacy
-  // (href, title, text) form, like the code override above.
-  r.image = function (...args: any[]) {
-    const first = args[0]
-    const href = typeof first === 'object' ? (first.href as string) : (args[0] as string)
-    const title = typeof first === 'object' ? (first.title as string | undefined) : (args[1] as string | undefined)
-    const text = typeof first === 'object' ? (first.text as string) : (args[2] as string)
-    const escapeAttr = (s: string) => s.replace(/"/g, '&quot;')
-    const titleAttr = title ? ` title="${escapeAttr(title)}"` : ''
-    return `<img src="${escapeAttr(resolveHref(href))}" alt="${escapeAttr(text)}"${titleAttr}>`
-  }
-  return r
-}
-
-marked.use({
-  gfm: true,
-  breaks: true,
-  renderer,
-})
-
 // DOMPurify's default URI allowlist (http/https/ftp/mailto/...) drops custom
 // schemes. `ourcode-file:` is the app's own local-file protocol (only serves
 // files under the user's opened roots), so markdown file previews can reference
@@ -137,30 +32,108 @@ marked.use({
 // no-op there.
 const ALLOWED_URI_REGEXP = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|ourcode-file):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
 
+/**
+ * Parsed-HTML cache for committed messages. `marked + hljs + DOMPurify` is the
+ * dominant cost when a long conversation is re-mounted (session switch, editor
+ * detach, window resize remount); the same message content parses to the same
+ * HTML, so keep the last N results. Only used when no per-call image rewriter
+ * is supplied (that callback makes the output context-dependent); the key
+ * includes the locale because the code-block Copy label is localized.
+ */
+const markdownHtmlCache = new Map<string, string>()
+const MARKDOWN_CACHE_LIMIT = 200
+const MARKDOWN_CACHE_MAX_CONTENT = 200_000
+
+function cachedMarkdownHtml(content: string, locale: string): string | null {
+  const key = `${locale}\u0000${content}`
+  const hit = markdownHtmlCache.get(key)
+  if (hit === undefined) return null
+  // LRU touch — re-insert so the most recently used entry is evicted last.
+  markdownHtmlCache.delete(key)
+  markdownHtmlCache.set(key, hit)
+  return hit
+}
+
+function cacheMarkdownHtml(content: string, locale: string, html: string): void {
+  if (content.length > MARKDOWN_CACHE_MAX_CONTENT) return
+  const key = `${locale}\u0000${content}`
+  markdownHtmlCache.set(key, html)
+  while (markdownHtmlCache.size > MARKDOWN_CACHE_LIMIT) {
+    const oldest = markdownHtmlCache.keys().next().value
+    if (oldest === undefined) break
+    markdownHtmlCache.delete(oldest)
+  }
+}
+
+function sanitizeMarkdownHtml(html: string): string {
+  // Sanitize before injecting: marked no longer sanitizes and AI/tool output is
+  // untrusted. `<mark>`, `<kbd>` and `<details>` are allowed as rich typography;
+  // nothing executable slips through (no onclick/onerror/script).
+  return DOMPurify.sanitize(html, {
+    ADD_TAGS: ['mark', 'kbd', 'details', 'summary'],
+    ADD_ATTR: ['open'],
+    ALLOWED_URI_REGEXP,
+  })
+}
+
 export default function MarkdownRenderer({ content, rewriteImageSrc }: MarkdownRendererProps) {
   const containerRef = useRef<HTMLDivElement>(null)
+  const locale = getLocale()
+  const copyLabel = t('common.copy')
+  const cacheable = !rewriteImageSrc
+  const cacheKey = `${locale}\u0000${content}`
+  const cached = cacheable ? cachedMarkdownHtml(content, locale) : null
+  const needsWorker = cacheable && cached === null && content.length >= MARKDOWN_WORKER_MIN_CHARS
+  /** Worker result for a very large message (keyed so a content change can't
+   *  show a stale render). */
+  const [asyncResult, setAsyncResult] = useState<{ key: string; html: string } | null>(null)
 
   const html = useMemo(() => {
-    try {
-      // Sanitize the rendered HTML to prevent XSS from AI/tool output
-      // (marked >= v5 no longer sanitizes; DOMPurify strips scripts/event handlers)
-      // Whitelist a few rich-typography tags so AI answers can emit <mark>
-      // highlights, <kbd> keys and <details>/<summary> collapsible panels —
-      // nothing executable slips through (no onclick/onerror/script allowed).
-      const parsed = rewriteImageSrc
-        ? marked.parse(content, { renderer: buildImageRewriterRenderer(rewriteImageSrc) })
-        : marked.parse(content)
-      return DOMPurify.sanitize(parsed as string, {
-        ADD_TAGS: ['mark', 'kbd', 'details', 'summary'],
-        ADD_ATTR: ['open'],
-        ALLOWED_URI_REGEXP,
-      })
-    } catch {
-      return DOMPurify.sanitize(`<p>${content}</p>`)
+    if (cached !== null) return cached
+    if (!needsWorker) {
+      try {
+        const parsed = rewriteImageSrc
+          ? renderMarkdownToHtmlWithImageRewriter(content, copyLabel, rewriteImageSrc)
+          : renderMarkdownToHtml(content, copyLabel)
+        const safe = sanitizeMarkdownHtml(parsed)
+        if (cacheable) cacheMarkdownHtml(content, locale, safe)
+        return safe
+      } catch {
+        return DOMPurify.sanitize(`<p>${escapeHtml(content)}</p>`)
+      }
     }
+    if (asyncResult?.key === cacheKey) return asyncResult.html
+    // Very large message still parsing off-thread — the skeleton branch below
+    // renders instead of blocking the UI thread.
+    return null
     // Re-render the code-block Copy label when the language changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [content, rewriteImageSrc, getLocale()])
+  }, [content, rewriteImageSrc, getLocale(), copyLabel, cacheable, cacheKey, cached, needsWorker, asyncResult])
+
+  useEffect(() => {
+    if (!needsWorker || asyncResult?.key === cacheKey) return
+    let cancelled = false
+    renderMarkdownInWorker(content, copyLabel)
+      .then((raw) => {
+        if (cancelled) return
+        const safe = sanitizeMarkdownHtml(raw)
+        cacheMarkdownHtml(content, locale, safe)
+        setAsyncResult({ key: cacheKey, html: safe })
+      })
+      .catch(() => {
+        if (cancelled) return
+        // Worker unavailable (CSP / crash): parse synchronously as a fallback so
+        // the message still renders, just with the old main-thread cost.
+        try {
+          const safe = sanitizeMarkdownHtml(renderMarkdownToHtml(content, copyLabel))
+          cacheMarkdownHtml(content, locale, safe)
+          setAsyncResult({ key: cacheKey, html: safe })
+        } catch {
+          setAsyncResult({ key: cacheKey, html: DOMPurify.sanitize(`<p>${escapeHtml(content)}</p>`) })
+        }
+      })
+    return () => { cancelled = true }
+  }, [needsWorker, asyncResult?.key, cacheKey, content, copyLabel, locale])
 
   // Event-delegated copy button (works under CSP, no inline handlers)
   useEffect(() => {
@@ -180,12 +153,21 @@ export default function MarkdownRenderer({ content, rewriteImageSrc }: MarkdownR
     return () => container.removeEventListener('click', handleClick)
   }, [])
 
-  return (
+  return html !== null ? (
     <div
       ref={containerRef}
       className="markdown-body text-sm leading-relaxed"
       dangerouslySetInnerHTML={{ __html: html }}
     />
+  ) : (
+    // Keep the SAME element/ref as the rendered branch: the copy-button
+    // delegation effect runs once on mount, so swapping in a different element
+    // would leave the listener attached to a detached node.
+    <div ref={containerRef} className="markdown-body text-sm leading-relaxed" aria-busy="true">
+      <div className="h-3 w-2/3 rounded bg-nova-hover animate-pulse mb-2" />
+      <div className="h-3 w-full rounded bg-nova-hover animate-pulse mb-2" />
+      <div className="h-3 w-5/6 rounded bg-nova-hover animate-pulse" />
+    </div>
   )
 }
 

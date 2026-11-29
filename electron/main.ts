@@ -14,6 +14,7 @@ import { isClawChannelId, CLAW_CHANNEL_IDS } from '../shared/claw'
 import { FileSystemService } from './services/file-system'
 import { FileIndexService } from './services/file-index'
 import { SQLiteStore } from './services/sqlite-store'
+import { ChatDbWorker } from './services/chat-db-worker'
 import { BackupService } from './services/backup'
 import { LspServer } from './services/lsp'
 import { DebugAdapterClient } from './services/debug'
@@ -43,6 +44,7 @@ import { CheckpointRepo } from './services/checkpoint-repo'
 import { detectRemoteAction, recordRemoteAction, remoteActionNote, listRemoteActions } from './services/remoteActions'
 import { createGitReadCache } from './services/git-read-cache'
 import { createWatchRegistry } from './services/watch-registry'
+import { clipMatchLine, toFileMatches, type SearchHit } from './services/search-parse'
 import { ensureWhisperServer, stopWhisperServer, whisperStatus } from './services/whisperRuntime'
 import { nodeTlsFetch } from './services/node-tls-fetch'
 import { fetchPage } from './services/web-safety'
@@ -465,6 +467,9 @@ let officeSnapshot: OfficeSnapshot | null = null
 let fileSystem: FileSystemService
 let fileIndex: FileIndexService
 let store: SQLiteStore
+/** Chat-history hot path (message hydration + session writes) off the main
+ *  process event loop. Falls back to `store` if the worker cannot start. */
+let chatDb: ChatDbWorker
 let backup: BackupService
 let mcp: MCPManager
 let appUpdater: AppUpdater | null = null
@@ -839,10 +844,33 @@ function createOfficeWindow(): void {
 }
 
 // ── Search backends ─────────────────────────────────────────────────────────
-// search:inFiles / search:files 的三级后端：内存索引（毫秒级）→ ripgrep
-// （10-100x 快）→ Node 遍历（兜底）。调用链见 registerIpcHandlers。
+// search:inFiles 的后端链路：ripgrep（原生、并行、不占主进程）→ 内存索引
+// （rg 不可用时的兜底）→ Node 遍历（最终兜底）。调用链见 registerIpcHandlers。
 
-type SearchInFilesResult = Array<{ filePath: string; fileName: string; lineNumber: number; lineContent: string; matchStart: number; matchEnd: number }>
+type SearchInFilesOptions = {
+  caseSensitive?: boolean
+  wholeWord?: boolean
+  regex?: boolean
+  filePattern?: string
+  excludeFolders?: string
+  mode?: 'files' | 'content'
+  maxResults?: number
+  includeIgnored?: boolean
+}
+
+type SearchInFilesResult = SearchHit[]
+
+/** 结果上限的默认值 / 硬上限。files 模式按文件数计，content 模式按行数计。 */
+const SEARCH_RESULT_LIMIT = 500
+const SEARCH_RESULT_HARD_LIMIT = 2000
+/** rg 读取的单文件体积上限：只防御超大日志 / 数据库导出这类病态文件，
+ *  正常源码、锁文件都远低于这个值（不设更低的上限，避免静默漏搜）。 */
+const SEARCH_MAX_FILESIZE = '20M'
+
+function resolveSearchLimit(n: number | undefined): number {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return SEARCH_RESULT_LIMIT
+  return Math.min(Math.max(Math.trunc(n), 1), SEARCH_RESULT_HARD_LIMIT)
+}
 
 /** 优先用随应用分发的 ripgrep（打包后固定在 resources/tools/ripgrep/）；
  *  开发 / 未打包环境先试仓库内置的对应平台/架构二进制，再退回 PATH 上的 rg。 */
@@ -884,19 +912,36 @@ function resolveClawGatewayPath(): string {
   return found
 }
 
-/** ripgrep 内容搜索。返回 null 表示 rg 不可用（调用方回退 Node 遍历）。 */
+/** ripgrep 搜索。返回 null 表示 rg 不可用（调用方回退索引 / Node 遍历）。
+ *
+ *  - 默认尊重 .gitignore（不再无条件 --no-ignore）：构建产物 / 依赖目录本来
+ *    就不该扫。需要搜被忽略的文件时由调用方显式传 includeIgnored。
+ *  - files 模式用 -c，每文件只回 path:count；content 模式才开 --json 回行内容。
+ *  - --no-config 避免用户 RIPGREP_CONFIG_PATH 里的个人配置改变搜索语义。
+ */
 function rgSearchInFiles(
   dirPath: string,
   query: string,
-  options?: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; filePattern?: string; excludeFolders?: string },
+  options?: SearchInFilesOptions,
 ): Promise<SearchInFilesResult | null> {
   return new Promise((resolve) => {
     const rgBin = resolveRgBinary()
     if (!rgBin) return resolve(null)
-    const args = ['--json', '--line-number', '--max-count', '50', '--no-ignore']
+    if (!query) return resolve([])
+    const mode = options?.mode === 'files' ? 'files' : 'content'
+    const maxResults = resolveSearchLimit(options?.maxResults)
+    const args = ['--no-config', '--color', 'never', '--max-filesize', SEARCH_MAX_FILESIZE]
+    if (mode === 'content') {
+      // --max-count 是「每个文件」的上限，避免单个大文件吃满全部结果
+      args.push('--json', '--line-number', '--max-count', '50')
+    } else {
+      // -c 输出 path:count；--with-filename 保证只传单个文件时也带路径
+      args.push('-c', '--with-filename')
+    }
     if (!options?.caseSensitive) args.push('-i')
     // 非 regex / 非整词 → 固定字符串，query 里的特殊字符不解释
     if (!options?.regex && !options?.wholeWord) args.push('-F')
+    if (options?.includeIgnored) args.push('--no-ignore')
     for (const d of DEFAULT_EXCLUDE_FOLDERS) args.push('-g', `!${d}`)
     if (options?.excludeFolders) {
       for (const d of options.excludeFolders.split(',').map((s) => s.trim()).filter(Boolean)) args.push('-g', `!${d}`)
@@ -910,9 +955,57 @@ function rgSearchInFiles(
     args.push('--', finalQuery, dirPath)
 
     const results: SearchInFilesResult = []
-    const maxResults = 500
     let done = false
     let buf = ''
+    const finish = (value: SearchInFilesResult | null) => {
+      if (done) return
+      done = true
+      resolve(value)
+    }
+    const pushContentMatch = (obj: any) => {
+      if (obj.type !== 'match') return
+      const data = obj.data
+      const full = String(data.lines?.text ?? '')
+      const filePath = String(data.path?.text ?? '')
+      const sm = data.submatches?.[0]
+      if (!sm) return
+      const matchText = String(sm.match?.text ?? '')
+      const start = full.indexOf(matchText)
+      const at = start === -1 ? 0 : start
+      const leading = full.length - full.trimStart().length
+      results.push({
+        filePath,
+        fileName: filePath.split(/[\\/]/).pop() || '',
+        lineNumber: data.line_number ?? 0,
+        lineContent: clipMatchLine(full.trim(), Math.max(0, at - leading)),
+        matchStart: at,
+        matchEnd: start === -1 ? matchText.length : start + matchText.length,
+      })
+    }
+    const pushFileCount = (line: string) => {
+      const sep = line.lastIndexOf(':')
+      if (sep <= 0) return
+      const count = Number.parseInt(line.slice(sep + 1), 10)
+      if (!Number.isFinite(count) || count <= 0) return
+      const filePath = line.slice(0, sep)
+      results.push({
+        filePath,
+        fileName: filePath.split(/[\\/]/).pop() || '',
+        lineNumber: 0,
+        lineContent: '',
+        matchStart: 0,
+        matchEnd: 0,
+        matchCount: count,
+      })
+    }
+    const pushLine = (line: string) => {
+      if (!line.trim()) return
+      if (mode === 'files') return pushFileCount(line)
+      try {
+        pushContentMatch(JSON.parse(line))
+      } catch { /* 非 JSON 行忽略 */ }
+    }
+
     const child = spawn(rgBin, args, { windowsHide: true, env: scrubbedSpawnEnv() })
     child.stdout.on('data', (d: Buffer) => {
       if (done) return
@@ -921,36 +1014,26 @@ function rgSearchInFiles(
       while ((nl = buf.indexOf('\n')) !== -1) {
         const line = buf.slice(0, nl)
         buf = buf.slice(nl + 1)
-        if (!line.trim()) continue
-        try {
-          const obj = JSON.parse(line)
-          if (obj.type !== 'match') continue
-          const data = obj.data
-          const full = String(data.lines?.text ?? '')
-          const filePath = String(data.path?.text ?? '')
-          const sm = data.submatches?.[0]
-          if (!sm) continue
-          const matchText = String(sm.match?.text ?? '')
-          const start = full.indexOf(matchText)
-          results.push({
-            filePath,
-            fileName: filePath.split(/[\\/]/).pop() || '',
-            lineNumber: data.line_number ?? 0,
-            lineContent: full.trim(),
-            matchStart: start === -1 ? 0 : start,
-            matchEnd: start === -1 ? matchText.length : start + matchText.length,
-          })
-          if (results.length >= maxResults) {
-            done = true
-            child.kill()
-            return resolve(results)
-          }
-        } catch { /* 非 JSON 行忽略 */ }
+        pushLine(line)
+        if (results.length >= maxResults) {
+          child.kill()
+          return finish(results)
+        }
       }
     })
-    child.on('error', () => { if (!done) { done = true; resolve(null) } })
-    child.on('close', () => { if (!done) { done = true; resolve(results) } })
-    child.stderr.on('data', () => { /* 忽略 */ })
+    let stderr = ''
+    child.on('error', () => finish(null))
+    child.on('close', (code) => {
+      // exit 1 = 正常但无匹配；2 = 参数 / 正则错误（也包括 PATH 上的旧版 rg
+      // 不认识新参数）。后者返回 null，让调用方回退索引 / Node 遍历，而不是
+      // 把「工具跑不起来」静默表现成「没有匹配」。
+      if (code === 2 && results.length === 0) {
+        console.warn('[search] ripgrep 失败，回退索引/遍历:', stderr.trim().slice(0, 300))
+        return finish(null)
+      }
+      finish(results)
+    })
+    child.stderr.on('data', (d: Buffer) => { if (stderr.length < 2000) stderr += d.toString() })
   })
 }
 
@@ -960,7 +1043,9 @@ function rgSearchFiles(dirPath: string, query: string, maxResults = 50): Promise
     const rgBin = resolveRgBinary()
     if (!rgBin) return resolve(null)
     if (!query) return resolve([])
-    const args = ['--files', '--no-ignore']
+    // 尊重 .gitignore（与内容搜索一致）：@ 引用找的是工作区里的源文件，
+    // 构建产物 / 依赖目录里的同名文件只会制造噪声。
+    const args = ['--no-config', '--files']
     for (const d of DEFAULT_EXCLUDE_FOLDERS) args.push('-g', `!${d}`)
     // glob 元字符（* ? [] 等）→ 真 glob：rg 的 --iglob 按相对路径匹配且 `*`
     // 不跨 `/`，故加 `**/` 前缀以匹配任意层级（与索引层 basename 匹配对齐）。
@@ -993,9 +1078,19 @@ function rgSearchFiles(dirPath: string, query: string, maxResults = 50): Promise
         }
       }
     })
+    let stderr = ''
     child.on('error', () => { if (!done) { done = true; resolve(null) } })
-    child.on('close', () => { if (!done) { done = true; resolve(results) } })
-    child.stderr.on('data', () => { /* 忽略 */ })
+    child.on('close', (code) => {
+      if (done) return
+      done = true
+      // 同内容搜索：rg 参数错误 / 旧版 rg → 回退 Node 遍历，而不是空结果短路。
+      if (code === 2 && results.length === 0) {
+        console.warn('[search] ripgrep 文件名搜索失败，回退遍历:', stderr.trim().slice(0, 300))
+        return resolve(null)
+      }
+      resolve(results)
+    })
+    child.stderr.on('data', (d: Buffer) => { if (stderr.length < 2000) stderr += d.toString() })
   })
 }
 
@@ -1003,10 +1098,10 @@ function rgSearchFiles(dirPath: string, query: string, maxResults = 50): Promise
 async function nodeWalkSearchInFiles(
   dirPath: string,
   query: string,
-  options?: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; filePattern?: string; excludeFolders?: string },
+  options?: SearchInFilesOptions,
 ): Promise<SearchInFilesResult> {
   const results: SearchInFilesResult = []
-  const maxResults = 500
+  const maxResults = resolveSearchLimit(options?.maxResults)
 
   const userExcludes = options?.excludeFolders
     ? options.excludeFolders.split(',').map((s) => s.trim()).filter(Boolean)
@@ -1310,9 +1405,9 @@ function registerIpcHandlers(): void {
       current.pending.add(changedPath)
       if (current.timer === null) current.timer = setTimeout(flush, 150)
     })
-    // Warm the search index in the background so the first search is already
-    // served from memory (MCP servers are loaded by the fs:watch handler, which
-    // also covers re-entering a project whose watcher never stopped).
+    // Mark the root as watched; the index itself builds lazily on the first
+    // search (see FileIndexService.markWatched) — warming the whole tree here
+    // used to saturate libuv's fs threadpool and freeze the main process.
     fileIndex.markWatched(root)
   }
 
@@ -1763,16 +1858,52 @@ function registerIpcHandlers(): void {
     return store.getCrypto().decryptForImport(encryptedData, password)
   })
 
-  ipcMain.handle('store:getSessions', async (_event, mode?: 'main' | 'office' | 'claw') => {
-    return store.getSessions(mode)
+  ipcMain.handle('store:getSessions', async (_event, mode?: 'main' | 'office' | 'claw', opts?: { withMessages?: boolean }) => {
+    return store.getSessions(mode, opts)
+  })
+
+  // Message bodies are fetched per session on activation — the list query stays
+  // metadata-only so startup does not parse every historical tool result.
+  // The read + JSON parse run on the chat worker; a dead worker falls back to
+  // the main-thread store so history still loads (just slower).
+  ipcMain.handle('store:getSessionMessages', async (_event, sessionId: string) => {
+    if (typeof sessionId !== 'string' || !sessionId) return []
+    try {
+      return await chatDb.getSessionMessages(sessionId)
+    } catch (error) {
+      console.error('chatDb.getSessionMessages failed, falling back:', error)
+      return store.getSessionMessages(sessionId)
+    }
   })
 
   ipcMain.handle('store:saveSession', async (_event, session) => {
-    return store.saveSession(session)
+    try {
+      return await chatDb.saveSession(session)
+    } catch (error) {
+      console.error('chatDb.saveSession failed, falling back:', error)
+      return store.saveSession(session)
+    }
+  })
+
+  // Metadata-only write for sessions whose message body was never hydrated
+  // (title/model/pin/archive changes must not be dropped just because the
+  // renderer is holding a list-only copy).
+  ipcMain.handle('store:saveSessionMeta', async (_event, session) => {
+    try {
+      return await chatDb.saveSessionMeta(session)
+    } catch (error) {
+      console.error('chatDb.saveSessionMeta failed, falling back:', error)
+      return store.saveSessionMeta(session)
+    }
   })
 
   ipcMain.handle('store:deleteSession', async (_event, id: string) => {
-    return store.deleteSession(id)
+    try {
+      return await chatDb.deleteSession(id)
+    } catch (error) {
+      console.error('chatDb.deleteSession failed, falling back:', error)
+      return store.deleteSession(id)
+    }
   })
 
   // Sub-agent run records (durable twin of the renderer's subagentProgress)
@@ -1795,6 +1926,9 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('store:resetAll', async () => {
+    // Let queued chat writes land before wiping the DB on the main connection,
+    // otherwise an in-flight save could re-insert into a reset database.
+    await chatDb.whenIdle().catch(() => {})
     store.resetAll()
   })
 
@@ -2065,20 +2199,27 @@ function registerIpcHandlers(): void {
     return { command: session.command, running: session.exitCode === null, output: session.chunks.join('') }
   })
 
-  // Search in files handler — 三级链路：内存索引（毫秒级）→ ripgrep（10-100x 快）
-  // → Node 遍历（兜底）。后两级保持原有语义：跳过 hidden / 排除目录、按行匹配。
-  ipcMain.handle('search:inFiles', async (_event, dirPath: string, query: string, options?: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; filePattern?: string; excludeFolders?: string }) => {
+  // Search in files handler — ripgrep 优先：原生多线程扫描且不占主进程事件循环。
+  // rg 不可用时才退回内存索引 / Node 遍历。输出有两种形态：
+  //  - files：每文件一条（路径 + 命中数），agent 搜索的默认形态，结果小一个数量级
+  //  - content：匹配行（搜索面板 / 需要行号与 replace 时）
+  ipcMain.handle('search:inFiles', async (_event, dirPath: string, query: string, options?: SearchInFilesOptions) => {
     assertPathReadable(dirPath)
-    // 1) 内存代码库索引：watched 根 + 内容就绪 + 简单子串查询 → 毫秒级
+    const mode: 'files' | 'content' = options?.mode === 'files' ? 'files' : 'content'
+    const normalized: SearchInFilesOptions = { ...options, mode, maxResults: resolveSearchLimit(options?.maxResults) }
+    if (!query) return []
+    // 1) ripgrep：默认尊重 .gitignore，跳过构建产物 / 依赖目录
+    const fromRg = await rgSearchInFiles(dirPath, query, normalized)
+    if (fromRg) return mode === 'files' ? toFileMatches(fromRg) : fromRg
+    // 2) 内存索引：只在 rg 不可用时兜底 —— 它在主进程逐行扫，大工程反而更慢，
+    //    还会和 IPC / 窗口消息抢事件循环。
     try {
-      const fromIndex = await fileIndex.searchContent(dirPath, query, options ?? {})
-      if (fromIndex) return fromIndex
-    } catch { /* 索引异常直接走 rg/遍历 */ }
-    // 2) ripgrep：更快，覆盖索引未就绪 / 超预算 / regex / wholeWord 的场景
-    const fromRg = await rgSearchInFiles(dirPath, query, options)
-    if (fromRg) return fromRg
+      const fromIndex = await fileIndex.searchContent(dirPath, query, normalized)
+      if (fromIndex) return mode === 'files' ? toFileMatches(fromIndex) : fromIndex
+    } catch { /* 索引异常走 Node 遍历 */ }
     // 3) 纯 Node 遍历兜底（rg 不存在或失败时保持可用）
-    return nodeWalkSearchInFiles(dirPath, query, options)
+    const walked = await nodeWalkSearchInFiles(dirPath, query, normalized)
+    return mode === 'files' ? toFileMatches(walked) : walked
   })
 
   // Search files by name (used by @-references in the chat input)
@@ -3591,6 +3732,11 @@ app.whenReady().then(() => {
   fileSystem = new FileSystemService()
   fileIndex = new FileIndexService(fileSystem)
   store = new SQLiteStore(userDataPath)
+  // Spawn after the main connection finished schema setup/migrations. Warm it
+  // in the background so the first conversation switch doesn't pay the startup
+  // cost; IPC falls back to the synchronous store if it can't start.
+  chatDb = new ChatDbWorker(userDataPath)
+  setTimeout(() => chatDb.warmup(), 1500)
   checkpointRepo = new CheckpointRepo(join(userDataPath, 'checkpoints'))
   // Trust needs the store for its durable grants, so it can only exist here.
   // The userData dir is the app's own and never needs asking about.
@@ -3679,9 +3825,14 @@ app.whenReady().then(() => {
     // （存在性校验 + 持久化 grant + 注册根目录）。
     return { ok: grantRendererProject(String(path ?? '')) }
   })
-  ipcMain.handle(IPC_CHANNELS.CLAW_UPDATE_SESSION_MODE, (_event, sessionId: string, mode: 'main' | 'office' | 'claw') => {
+  ipcMain.handle(IPC_CHANNELS.CLAW_UPDATE_SESSION_MODE, async (_event, sessionId: string, mode: 'main' | 'office' | 'claw') => {
     if (typeof sessionId !== 'string' || !['main', 'office', 'claw'].includes(mode)) return { ok: false }
-    store.updateSessionMode(sessionId, mode)
+    try {
+      await chatDb.updateSessionMode(sessionId, mode)
+    } catch (error) {
+      console.error('chatDb.updateSessionMode failed, falling back:', error)
+      store.updateSessionMode(sessionId, mode)
+    }
     return { ok: true }
   })
 
@@ -3806,7 +3957,7 @@ app.whenReady().then(() => {
   })
 })
 
-app.on('window-all-closed', () => {
+app.on('window-all-closed', async () => {
   mcp?.stopAll()
   void stopAllLspServers()
   void stopDebugSession()
@@ -3814,6 +3965,9 @@ app.on('window-all-closed', () => {
   // app stays alive with zero windows (activate re-creates one), so closing the
   // store here made every later store:* IPC throw "database is not open".
   if (process.platform !== 'darwin') {
+    // Drain queued chat writes before closing (the worker owns its connection).
+    await chatDb?.whenIdle().catch(() => {})
+    chatDb?.dispose()
     store.close()
     app.quit()
   }
@@ -3824,5 +3978,6 @@ app.on('will-quit', () => {
   void shutdownComputerUse()
   browserClose()
   claw?.shutdownNow()
+  chatDb?.dispose()
   store.close()
 })

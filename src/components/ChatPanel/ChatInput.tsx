@@ -1,7 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useChatStore, QueuedMessage } from '@/stores/chatStore'
 import { isCompanySession } from '@/services/permissions/companyGuard'
-import { MessageAttachment } from '@/types'
 import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { filterSlashCommands, buildSlashPrompt, getEditorSlashContext, getAllSlashCommands, SLASH_COMMANDS, SlashCommand } from '@/services/commands/slashCommands'
@@ -14,7 +13,8 @@ import ContextBreakdownPopover from './ContextBreakdownPopover'
 import { formatTokenCount } from '@/services/llm/contextUsage'
 import { dragSource } from '../Sidebar/FileTreeNode'
 import FileChip from './FileChip'
-import { isPathInside, makeFileLink, extractPathsFromUriList, basename } from '@/utils/fileRefs'
+import { isPathInside, makeFileLink, basename } from '@/utils/fileRefs'
+import { dragHasFiles, extractDroppedPaths } from '@/utils/fileDrop'
 import { isComposingEvent } from '@/utils/composition'
 import {
   DEFAULT_STT_CONFIG,
@@ -28,8 +28,8 @@ import {
   saveSttConfig,
   transcribeRecording,
 } from '@/services/speech/stt'
-import { fileToImageAttachment, imageAttachmentDataUrl, isImageFile, MAX_IMAGES_PER_MESSAGE } from '@/utils/imageAttach'
-import { v4 as uuidv4 } from 'uuid'
+import { imageAttachmentDataUrl, isImageFile } from '@/utils/imageAttach'
+import { useImageAttachments } from '@/hooks/useImageAttachments'
 
 /** Localized description for a slash command (falls back to the stored text). */
 const slashDescription = (cmd: SlashCommand, t: (key: TranslationKey, vars?: Record<string, string | number>) => string) =>
@@ -39,84 +39,6 @@ const slashDescription = (cmd: SlashCommand, t: (key: TranslationKey, vars?: Rec
  *  ChatInput on every store update (e.g. each streaming chunk of a parallel
  *  conversation), since zustand compares with Object.is. */
 const EMPTY_QUEUE: QueuedMessage[] = []
-
-/**
- * Resolve the absolute path of a dropped File. Prefers the preload's
- * webUtils.getPathForFile bridge, then falls back to the legacy File.path
- * that Electron ≤ 31 still exposes. Without the fallback, a stale preload
- * (app started before the bridge was added) makes every OS drop silently
- * no-op. Returns '' when the file has no resolvable path.
- */
-function resolveFilePath(file: File): string {
-  const api = (window as any).electronAPI
-  if (api?.getPathForFile) {
-    try {
-      const p: unknown = api.getPathForFile(file)
-      if (typeof p === 'string' && p) return p
-    } catch {
-      /* bridge unavailable/throws — try the legacy path below */
-    }
-  }
-  const legacy = (file as any).path
-  return typeof legacy === 'string' ? legacy : ''
-}
-
-/**
- * Extract absolute paths from a drop's DataTransfer through every channel that
- * can carry them. Some drag sources / environments don't populate
- * `dataTransfer.files` on drop even though the drag was accepted (dragover
- * showed the hint); the files may still be reachable via `items` or the
- * `text/uri-list` payload (file:// URLs). Returns [] when nothing resolved.
- */
-function extractDroppedPaths(dt: DataTransfer | null): string[] {
-  if (!dt) return []
-  const paths: string[] = []
-
-  // 1) dataTransfer.files (standard OS file drags)
-  for (const file of Array.from(dt.files)) {
-    const p = resolveFilePath(file)
-    if (p) paths.push(p)
-  }
-
-  // 2) dataTransfer.items — file-kind items when .files came up empty. Prefer
-  //    webkitGetAsEntry(): it reports the real absolute path (drive + fullPath)
-  //    for BOTH files and folders, and works even when the File objects carry
-  //    no path (files:0 is common on some drag sources / sandboxed renderers).
-  if (paths.length === 0) {
-    for (const item of Array.from(dt.items)) {
-      if (item.kind !== 'file') continue
-      const entry = (item as any).webkitGetAsEntry?.()
-      if (entry) {
-        const rootName = String(entry.filesystem?.name || '')
-        const fullPath = String(entry.fullPath || '')
-        if (rootName && fullPath) {
-          const drive = rootName.endsWith(':') ? rootName : rootName + ':'
-          paths.push(drive + fullPath.replace(/\//g, '\\'))
-          continue
-        }
-      }
-      const f = item.getAsFile()
-      if (!f) continue
-      const p = resolveFilePath(f)
-      if (p) paths.push(p)
-    }
-  }
-
-  // 3) text/uri-list → file:// URLs (last resort; some drag sources send only
-  //    URI data and no File objects — e.g. browsers / virtual file items)
-  if (paths.length === 0) {
-    const uris = dt.getData('text/uri-list') || dt.getData('text/plain') || ''
-    for (const p of extractPathsFromUriList(uris)) paths.push(p)
-  }
-  return paths
-}
-
-/** Whether a drag payload carries file data at all (used to decide whether an
- *  empty result is an error worth surfacing vs. a plain text drag). */
-function dragHasFiles(dt: DataTransfer | null): boolean {
-  if (!dt) return false
-  return Array.from(dt.types).includes('Files') || dt.files.length > 0 || Array.from(dt.items).some((i) => i.kind === 'file')
-}
 
 export default function ChatInput({
   // Office 模式专用按钮文案覆盖：默认空字符串时沿用 i18n 默认（发送/结束）。
@@ -146,7 +68,7 @@ export default function ChatInput({
   const [isDragOver, setIsDragOver] = useState(false)
   /** 随消息发送的图片（视觉输入）。与 contextFiles 不同：附件是路径引用，
    *  图片是真正的多模态内容，会编码进 LLM 请求。 */
-  const [images, setImages] = useState<MessageAttachment[]>([])
+  const { images, addImageFiles: attachImageFiles, removeImage, clearImages } = useImageAttachments()
   const imageInputRef = useRef<HTMLInputElement>(null)
   const t = useI18n()
 
@@ -449,32 +371,6 @@ export default function ChatInput({
     }
   }, [effectiveRoot, t])
 
-  /** Read image files (button / paste / drop) into `images`. Oversized or
-   *  undecodable files are reported instead of silently vanishing; the count is
-   *  capped so one message can't carry a megabyte-per-image slideshow. */
-  const attachImageFiles = useCallback(async (files: File[]): Promise<MessageAttachment[]> => {
-    const picked = files.filter(isImageFile)
-    if (picked.length === 0) return []
-    const attached: MessageAttachment[] = []
-    for (const file of picked) {
-      try {
-        attached.push(await fileToImageAttachment(file, uuidv4()))
-      } catch {
-        useUIStore.getState().showNotification(t('chat.imageReadFailed', { name: file.name || 'image' }), 'error')
-      }
-    }
-    if (attached.length === 0) return []
-    setImages((prev) => {
-      const next = [...prev, ...attached]
-      if (next.length > MAX_IMAGES_PER_MESSAGE) {
-        useUIStore.getState().showNotification(t('chat.imageTooMany', { max: MAX_IMAGES_PER_MESSAGE }), 'warning')
-        return next.slice(0, MAX_IMAGES_PER_MESSAGE)
-      }
-      return next
-    })
-    return attached
-  }, [t])
-
   const handleAddImages = useCallback(async (files: FileList | null) => {
     if (!files || files.length === 0) return
     await attachImageFiles(Array.from(files))
@@ -666,7 +562,7 @@ export default function ChatInput({
       queueMessage(activeSessionId, content, images)
       setInput('')
       setContextFiles([])
-      setImages([])
+      clearImages()
       setDirMap({})
       setQueuedHint(true)
       setTimeout(() => setQueuedHint(false), 2000)
@@ -675,7 +571,7 @@ export default function ChatInput({
 
     setInput('')
     setContextFiles([])
-    setImages([])
+    clearImages()
     setDirMap({})
 
     if (activeSessionId) {
@@ -847,7 +743,7 @@ export default function ChatInput({
                 className="h-12 w-12 object-cover rounded border border-nova-border"
               />
               <button
-                onClick={() => setImages((prev) => prev.filter((x) => x.id !== img.id))}
+                onClick={() => removeImage(img.id)}
                 title={t('chat.removeImage')}
                 className="absolute -top-1.5 -right-1.5 hidden group-hover:flex w-4 h-4 items-center justify-center rounded-full bg-nova-surface border border-nova-border text-nova-text-muted hover:text-nova-text-primary text-[11px] leading-none"
               >

@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, useCallback, useMemo, Fragment, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, Fragment, useSyncExternalStore } from 'react'
 import { useChatStore } from '@/stores/chatStore'
 import { useEditorStore } from '@/stores/editorStore'
 import ChatMessage from './ChatMessage'
-import ThinkingSection from './ThinkingSection'
+import ProcessStepRow, { ThinkingRow } from './ProcessStepRow'
 import {
   collapseAllExpandedBlocks,
   getExpandedBlockCount,
@@ -45,6 +45,26 @@ function MessageDragHandle({
       </svg>
     </span>
   )
+}
+
+/** Start index of a transcript window containing at most `budget` messages,
+ *  always including its newest turn. Module-level so the "load earlier"
+ *  callback does not need it as a dependency. */
+type WindowedTurn =
+  | { kind: 'user'; message: unknown }
+  | { kind: 'assistant'; messages: unknown[] }
+
+function computeWindowStart(list: ReadonlyArray<WindowedTurn>, budget: number): number {
+  let start = list.length
+  let used = 0
+  for (let i = list.length - 1; i >= 0; i--) {
+    const turn = list[i]
+    const size = turn.kind === 'assistant' ? turn.messages.length : 1
+    if (used + size > budget && start < list.length) break
+    used += size
+    start = i
+  }
+  return start
 }
 
 export default function ChatMessages() {
@@ -267,11 +287,15 @@ export default function ChatMessages() {
   // HARD REQUIREMENT: one user message → ONE assistant bubble. Consecutive
   // assistant messages (multi-round agent runs) group into a single display
   // turn sharing one avatar/header; the events INSIDE merge into ONE
-  // 「思考与执行过程」collapse block (thinking → text → tool rows per round,
+  // 「执行过程」collapse block (thinking → text → tool rows per round,
   // interleaved in real order), with the final answer below the block.
   // Tool pairing messages (role='tool') are skipped — their results already
   // render inline inside the assistant message's ToolStepRow.
   const messages = useMemo(() => activeSession?.messages || [], [activeSession?.messages])
+  // false while a list-only session's body is being fetched from SQLite. The
+  // empty/welcome state must stay hidden until the load resolves, otherwise a
+  // restored long conversation flashes "no messages" (and looks wiped).
+  const messagesLoaded = activeSession?.messagesLoaded !== false
   const visibleMessages = useMemo(() => messages.filter((m) => m.role !== 'tool'), [messages])
   // Message id → index in the unfiltered array, for O(1) drag-drop lookups in
   // the turn map below. findIndex per turn was O(turns×messages) recomputed on
@@ -283,7 +307,7 @@ export default function ChatMessages() {
   }, [messages])
   const turns = useMemo(() => {
     // 连续 assistant 消息合并为一个气泡（turn），多轮思考与工具调用按真实
-    // 顺序渲染进单个「思考与执行过程」折叠块（思考 → 文字 → 工具 → …），
+    // 顺序渲染进单个「执行过程」折叠块（思考 → 文字 → 工具 → …），
     // 最终回答的 markdown 正文显示在折叠块下方。
     const result: Array<{ kind: 'user'; message: ChatMessageType } | { kind: 'assistant'; messages: ChatMessageType[] }> = []
     for (const m of messages) {
@@ -298,6 +322,93 @@ export default function ChatMessages() {
     }
     return result
   }, [messages])
+
+  // ── Transcript windowing ────────────────────────────────────────────────
+  // A long agent session easily reaches 1000+ messages. Mounting every turn on
+  // session switch costs seconds (React elements + marked/hljs parse + DOM)
+  // even though only the last few screens are visible. Render only the newest
+  // ~120 messages; scrolling near the top prepends the previous page while
+  // keeping the reading position. History-edit mode opts out — drag reorder
+  // needs the whole list and the mode is short-lived/explicit.
+  const TRANSCRIPT_INITIAL_MESSAGES = 120
+  const TRANSCRIPT_PAGE_MESSAGES = 120
+  const windowRef = useRef<{ sessionId: string; start: number; pendingHydration: boolean } | null>(null)
+  /** scrollHeight/scrollTop captured before prepending; consumed by the layout
+   *  effect below to keep the user anchored to the same turn. */
+  const pendingScrollAnchorRef = useRef<{ height: number; top: number } | null>(null)
+  /** Bumped after `windowRef.start` changes — the ref is the source of truth so
+   *  a session switch can compute its window during render (no all-history
+   *  first paint), while this just schedules the re-render for "load earlier". */
+  const [, bumpWindow] = useState(0)
+
+  /** Start index (in `turns`) of the window rendered below. */
+  const windowSessionId = activeSession?.id ?? ''
+  if (!windowRef.current || windowRef.current.sessionId !== windowSessionId) {
+    windowRef.current = {
+      sessionId: windowSessionId,
+      start: messagesLoaded ? computeWindowStart(turns, TRANSCRIPT_INITIAL_MESSAGES) : 0,
+      // A list-only session renders once with an empty body before the lazy
+      // load lands; the window must be computed AFTER hydration (otherwise the
+      // start stays 0 and the whole restored history mounts).
+      pendingHydration: !messagesLoaded,
+    }
+  } else if (windowRef.current.pendingHydration && messagesLoaded) {
+    windowRef.current.pendingHydration = false
+    windowRef.current.start = computeWindowStart(turns, TRANSCRIPT_INITIAL_MESSAGES)
+  } else if (windowRef.current.start > turns.length) {
+    // History shrank (delete / regenerate / undo) — clamp so the window is valid.
+    windowRef.current.start = Math.max(0, turns.length - 1)
+  }
+  const renderStart = editEnabled
+    ? 0
+    : Math.min(windowRef.current.start, Math.max(0, turns.length - 1))
+  const hasEarlierTurns = renderStart > 0
+
+  const topSentinelRef = useRef<HTMLDivElement>(null)
+
+  const loadEarlierTurns = useCallback(() => {
+    if (!windowRef.current || !hasEarlierTurns) return
+    const el = scrollRef.current
+    if (el) pendingScrollAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop }
+    const earlier = turns.slice(0, renderStart)
+    windowRef.current = {
+      sessionId: windowRef.current.sessionId,
+      start: computeWindowStart(earlier, TRANSCRIPT_PAGE_MESSAGES),
+      pendingHydration: false,
+    }
+    bumpWindow((n) => n + 1)
+  }, [hasEarlierTurns, renderStart, turns])
+
+  // Keep the turn the user was reading at the same viewport position after
+  // older turns are inserted above. Run twice: once synchronously after DOM
+  // mutation and once on the next frame, when content-visibility rows have
+  // resolved their real heights (their placeholder height differs otherwise).
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    const anchor = pendingScrollAnchorRef.current
+    pendingScrollAnchorRef.current = null
+    if (!el || !anchor) return
+    const apply = () => { el.scrollTop = anchor.top + (el.scrollHeight - anchor.height) }
+    apply()
+    const raf = window.requestAnimationFrame(apply)
+    return () => window.cancelAnimationFrame(raf)
+  })
+
+  // Auto-load the previous page when the transcript nears the top (the button
+  // in the sentinel is the fallback for short windows / disabled observers).
+  useEffect(() => {
+    const root = scrollRef.current
+    const sentinel = topSentinelRef.current
+    if (!root || !sentinel || !hasEarlierTurns) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) loadEarlierTurns()
+      },
+      { root, rootMargin: '600px 0px 0px 0px', threshold: 0 },
+    )
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [hasEarlierTurns, loadEarlierTurns])
   // True while the last committed assistant message still has tool calls awaiting
   // results — their ToolStepRows render above (spinner → ✓/✗ in place), so the
   // live turn below must stay hidden during that execution phase. NOTE: pairing
@@ -321,6 +432,10 @@ export default function ChatMessages() {
   // continues that bubble instead of opening a second avatar/header, so the
   // whole run reads as ONE conversation bubble.
   const lastTurnIsAssistant = turns.length > 0 && turns[turns.length - 1].kind === 'assistant'
+  // 时间线的步号：当前流式轮 = 已提交的轮数 + 1。与 AgentProcessBlock 的步骤
+  // 编号同一套（空轮极少见，允许差一步），提交后不会换号。
+  const lastTurn = turns[turns.length - 1]
+  const liveStepIndex = lastTurn?.kind === 'assistant' ? lastTurn.messages.length + 1 : 1
 
   // Defined BEFORE the early return — React hooks must run unconditionally
   // (useCallback would otherwise be called conditionally when no session is open).
@@ -437,7 +552,14 @@ export default function ChatMessages() {
         </div>
       )}
 
-      {messages.length === 0 && !isThisSessionLoading && (
+      {!messagesLoaded && (
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-nova-text-muted py-10">
+          <span className="w-4 h-4 rounded-full border-2 border-nova-border border-t-nova-accent animate-spin" />
+          {t('chat.loadingHistory')}
+        </div>
+      )}
+
+      {messagesLoaded && messages.length === 0 && !isThisSessionLoading && (
         <div className="flex-1 flex flex-col">
           {/* Welcome card (design: centered icon + title + description) */}
           <div className="flex-1 flex flex-col items-center justify-center text-center px-4 min-h-0">
@@ -469,7 +591,23 @@ export default function ChatMessages() {
         </div>
       )}
 
-      {turns.map((turn, index) => {
+      {/* Windowed transcript: the sentinel prepends the previous page as the
+          reader approaches the top (button click is the keyboard/no-observer
+          fallback). Only mounted when older turns actually exist. */}
+      {hasEarlierTurns && (
+        <div ref={topSentinelRef} className="flex justify-center py-1">
+          <button
+            type="button"
+            onClick={loadEarlierTurns}
+            className="px-3 py-1.5 text-[11px] rounded-full border border-nova-border bg-nova-surface/60 text-nova-text-muted hover:text-nova-text-primary hover:bg-nova-hover transition-colors"
+          >
+            {t('chat.loadEarlier', { count: renderStart })}
+          </button>
+        </div>
+      )}
+
+      {turns.slice(renderStart).map((turn, localIndex) => {
+        const index = renderStart + localIndex
         const turnAt = turn.kind === 'user' ? turn.message.createdAt : turn.messages[0].createdAt
         const prevTurn = index > 0 ? turns[index - 1] : null
         const prevAt = prevTurn
@@ -521,7 +659,7 @@ export default function ChatMessages() {
         }
 
         // Assistant turn — ONE bubble: one avatar/header, all rounds' thinking
-        // and tool calls merged into ONE 「思考与执行过程」collapse block, with
+        // and tool calls merged into ONE 「执行过程」collapse block, with
         // the final answer rendered below it.
         const firstId = turn.messages[0].id
         const originalIndex = messageIndex.get(firstId) ?? -1
@@ -549,7 +687,7 @@ export default function ChatMessages() {
             )}
             <div className="flex flex-col gap-1.5">
               {/* 聚合模式：整个 turn 渲染为一个 ChatMessage —— 多轮思考与
-                  工具调用合并进单个「思考与执行过程」折叠块，最终回答在块下方。
+                  工具调用合并进单个「执行过程」折叠块，最终回答在块下方。
                   key 必须用 turn 的首条消息 id（稳定身份）而非末条：agent 多轮
                   运行时每提交一轮就会往 turn 末尾追加一条 assistant 消息，若用
                   末条 id 作 key，整轮会重挂载，用户正展开查看的历史工具调用
@@ -563,6 +701,9 @@ export default function ChatMessages() {
                 isSelected={turn.messages.some((m) => selectedIds.has(m.id))}
                 onToggleSelect={(id) => toggleTurnSelection(turn.messages, id)}
                 renderFileChanges={isLastTurn}
+                /* 只有「当前正在产出的这一轮」才把最后一条消息的正文当过程旁白；
+                   历史 turn（即使新 turn 正在运行）最后一条永远是最终回答。 */
+                liveTurn={isLastTurn && isThisSessionLoading}
               />
             </div>
           </div>
@@ -589,6 +730,7 @@ export default function ChatMessages() {
           sessionId={activeSession.id}
           isToolsExecuting={isToolsExecuting}
           lastTurnIsAssistant={lastTurnIsAssistant}
+          stepIndex={liveStepIndex}
         />
       )}
 
@@ -660,10 +802,13 @@ function LiveStreamBlock({
   sessionId,
   isToolsExecuting,
   lastTurnIsAssistant,
+  stepIndex,
 }: {
   sessionId: string
   isToolsExecuting: boolean
   lastTurnIsAssistant: boolean
+  /** 当前流式轮在时间线中的步号（已提交轮数 + 1） */
+  stepIndex: number
 }) {
   const isThisSessionLoading = useChatStore((s) => s.runningSessionIds.includes(sessionId))
   const stream = useChatStore((s) => s.streamingBySession[sessionId])
@@ -733,41 +878,54 @@ function LiveStreamBlock({
             {t('chat.idleCount', { minutes: Math.floor(idleSeconds / 60), seconds: idleSeconds % 60 })}
           </div>
         )}
-        {/* Thinking streams collapsed — the "思考中…" pulse line shows the
-            model is working without flooding the transcript with its raw
-            monologue; click to peek. The elapsed seconds keep the collapsed
-            row alive (a bare dot row reads as "frozen" during long reasoning).
-            Committed turns collapse into the AgentProcessBlock below. */}
-        {stream?.thinking && (
-          <ThinkingSection thinking={stream.thinking} streaming elapsedSeconds={runElapsed} />
-        )}
-        {stream?.content ? (
-          <div className="text-sm text-nova-text-primary leading-relaxed">
-            <StreamingMarkdown content={stream.content} />
-            <span className="animate-pulse-dot text-nova-accent">▋</span>
-          </div>
-        ) : !stream?.thinking ? (
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center gap-2 text-nova-text-muted text-sm">
-              <div className="flex gap-1">
-                <span className="w-1.5 h-1.5 rounded-full animate-think-bounce" style={{ background: 'var(--text-muted)' }} />
-                <span className="w-1.5 h-1.5 rounded-full animate-think-bounce" style={{ background: 'var(--text-muted)', animationDelay: '0.2s' }} />
-                <span className="w-1.5 h-1.5 rounded-full animate-think-bounce" style={{ background: 'var(--text-muted)', animationDelay: '0.4s' }} />
+        {/* 当前流式轮 = 时间线上的下一步。和已提交步骤用同一套 ProcessStepRow：
+            思考在步内是独立折叠行，正文是这一步的内容；提交后只换状态点，
+            不换字号/颜色/位置（旧版流式用 14px 主色、提交后变 12px 灰字，
+            每轮都「跳」一次，用户看到的就是思考与输出穿插着走）。 */}
+        <div className="px-1.5">
+          <ProcessStepRow
+            index={stepIndex}
+            live
+            status="running"
+            expanded
+            expandable={false}
+            last
+            headline={
+              stream?.content
+                ? t('chat.processStatusWriting', { step: stepIndex })
+                : t('chat.processStatusThinking', { step: stepIndex })
+            }
+          >
+            {stream?.thinking && <ThinkingRow thinking={stream.thinking} streaming />}
+            {stream?.content ? (
+              <div className="text-sm text-nova-text-primary leading-relaxed">
+                <StreamingMarkdown content={stream.content} />
+                <span className="animate-pulse-dot text-nova-accent">▋</span>
               </div>
-              <span>{t('chat.thinking')}</span>
-            </div>
-            {/* 动作期状态反馈：真实阶段（准备上下文 / 压缩历史 / 等待模型首
-                token）+ 该阶段已耗时，而非笼统的「正在根据代码库分析…」。
-                无阶段时（理论上只有 loading 标记刚置位的瞬间）回落旧文案。 */}
-            <div className="pl-0.5 text-[11px] text-nova-text-muted/70">
-              {runPhase?.phase === 'preparing' && t('chat.phasePreparing')}
-              {runPhase?.phase === 'compacting' && t('chat.phaseCompacting')}
-              {runPhase?.phase === 'waiting' && t('chat.phaseWaiting')}
-              {(!runPhase || runPhase.phase === 'streaming') && t('chat.analyzing')}
-              {phaseElapsed > 0 ? ` ${phaseElapsed}s` : ''}
-            </div>
-          </div>
-        ) : null}
+            ) : (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-2 text-nova-text-muted text-sm">
+                  <div className="flex gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full animate-think-bounce" style={{ background: 'var(--text-muted)' }} />
+                    <span className="w-1.5 h-1.5 rounded-full animate-think-bounce" style={{ background: 'var(--text-muted)', animationDelay: '0.2s' }} />
+                    <span className="w-1.5 h-1.5 rounded-full animate-think-bounce" style={{ background: 'var(--text-muted)', animationDelay: '0.4s' }} />
+                  </div>
+                  <span>{t('chat.thinking')}</span>
+                </div>
+                {/* 动作期状态反馈：真实阶段（准备上下文 / 压缩历史 / 等待模型首
+                    token）+ 该阶段已耗时，而非笼统的「正在根据代码库分析…」。
+                    无阶段时（理论上只有 loading 标记刚置位的瞬间）回落旧文案。 */}
+                <div className="pl-0.5 text-[11px] text-nova-text-muted/70">
+                  {runPhase?.phase === 'preparing' && t('chat.phasePreparing')}
+                  {runPhase?.phase === 'compacting' && t('chat.phaseCompacting')}
+                  {runPhase?.phase === 'waiting' && t('chat.phaseWaiting')}
+                  {(!runPhase || runPhase.phase === 'streaming') && t('chat.analyzing')}
+                  {phaseElapsed > 0 ? ` ${phaseElapsed}s` : ''}
+                </div>
+              </div>
+            )}
+          </ProcessStepRow>
+        </div>
       </div>
     </div>
   )

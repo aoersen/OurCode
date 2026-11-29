@@ -79,6 +79,13 @@ export interface ChatSession {
   model: string
   modelParams: ModelParams
   messages: ChatMessage[]
+  /** Renderer-only: false when this session came from the list query and its
+   *  messages have not been fetched yet. Undefined/true means `messages` is
+   *  authoritative (new session, imported, forked, or hydrated). */
+  messagesLoaded?: boolean
+  /** Total messages stored for this session (list views use it while the body
+   *  is still unloaded). Falls back to `messages.length` when absent. */
+  messageCount?: number
   createdAt: number
   updatedAt: number
   /** 最近一次用户发消息的时间。会话列表按此排序——agent 运行期间 updatedAt
@@ -769,6 +776,14 @@ export interface SearchOptions {
   regex?: boolean
   filePattern?: string // e.g. "*.ts,*.tsx"
   excludeFolders?: string // e.g. "node_modules,.git,dist"
+  /** 输出形态。files：每个文件只回一条（路径 + 命中数），给 agent 用，结果体量
+   *  小一个数量级；content：回匹配行（搜索面板 / 需要行号与 replace 时）。 */
+  mode?: 'files' | 'content'
+  /** 结果上限（files 按文件数，content 按行数）。默认 500。 */
+  maxResults?: number
+  /** 默认尊重 .gitignore（不扫构建产物 / 依赖目录）；true 时才用 --no-ignore
+   *  搜索被忽略的文件。 */
+  includeIgnored?: boolean
 }
 
 // Search result
@@ -779,6 +794,8 @@ export interface SearchResult {
   lineContent: string
   matchStart: number
   matchEnd: number
+  /** files 模式下该文件的命中次数（content 模式不填）。 */
+  matchCount?: number
 }
 
 // ───────────────────── Usage statistics ─────────────────────

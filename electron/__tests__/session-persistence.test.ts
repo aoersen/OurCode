@@ -62,6 +62,44 @@ describe.skipIf(!sqliteUsable)('SQLiteStore session persistence', () => {
     return { ...base, ...overrides }
   }
 
+  function makeMsg(id: string, content: string, sortOrder: number) {
+    return {
+      id,
+      role: 'user' as const,
+      content,
+      sortOrder,
+      contextFiles: [],
+      tokenCount: 0,
+      createdAt: 1000 + sortOrder,
+    }
+  }
+
+  it('incremental save with an explicit diff preserves untouched rows and deletes only the listed ones', () => {
+    store.saveSession(makeSession({ messages: [makeMsg('m1', 'one', 0), makeMsg('m2', 'two', 1)] }))
+
+    // Metadata-only change: empty diff + empty deleted list must keep history.
+    store.saveSession({ ...makeSession(), messages: [], deletedMessageIds: [] } as any)
+    let loaded = store.getSessions()[0]
+    expect(loaded.messages.map((m) => m.content)).toEqual(['one', 'two'])
+
+    // One edited message + one deleted, in a single incremental payload.
+    store.saveSession({
+      ...makeSession(),
+      messages: [makeMsg('m1', 'one-edited', 0)],
+      deletedMessageIds: ['m2'],
+    } as any)
+    loaded = store.getSessions()[0]
+    expect(loaded.messages.map((m) => m.content)).toEqual(['one-edited'])
+  })
+
+  it('saveSessionMeta updates the session row without touching message bodies', () => {
+    store.saveSession(makeSession({ title: 'old', messages: [makeMsg('m1', 'keep', 0)] }))
+    store.saveSessionMeta({ ...makeSession({ title: 'new' }), messages: [] } as any)
+    const loaded = store.getSessions()[0]
+    expect(loaded.title).toBe('new')
+    expect(loaded.messages.map((m) => m.content)).toEqual(['keep'])
+  })
+
   it('persists projectEditMode (完全访问) and lastUserMessageAt across save/load', () => {
     const session = makeSession({
       projectEditMode: 'yolo',

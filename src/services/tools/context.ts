@@ -108,8 +108,11 @@ export function hasExplicitReference(text: string): boolean {
   if (/`[^`\n]+`/.test(t)) return true                    // `identifier`
   if (/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}\b/.test(t)) return true // main.ts / a.b.c
   if (/[\\/][\w.-]+[\\/]/.test(t)) return true            // src/foo/ / \src\
-  // 至少一个拉丁标识符（长度 ≥3，非停用词）——纯中文聊天不会命中
-  return extractKeywords(t).some((k) => /[a-z0-9]/.test(k) && k.length >= 3)
+  // 只认「看起来像代码符号」的拉丁标识符：含下划线（search_in_files）或
+  // 同时有大写和小写（processView / useState）。以前任意长度 ≥3 的英文单词
+  // 都会命中，等于每条普通消息都先付两次全项目搜索；纯自然语言现在不会触发。
+  const candidates = t.match(/\b[A-Za-z][A-Za-z0-9_]{2,}\b/g) || []
+  return candidates.some((w) => w.includes('_') || (/[a-z]/.test(w) && /[A-Z]/.test(w)))
 }
 
 /** 文档/笔记类后缀：这些文件往往是别的会话留下的工作记录，只有用户显式点名
@@ -145,45 +148,39 @@ export async function retrieveRelevantContext(
 
   const matches: Array<{ path: string; line?: number; content?: string; score: number }> = []
 
-  // 1) File-name matches (highest signal) — only when we have a keyword to
-  //    search by (explicit attachments alone must not call search with undefined)
-  if (keywords.length > 0 && allowSearch) {
-    console.time(`[检索] searchFiles "${keywords[0]}" @ ${rootPath}`)
-    try {
-      const nameHits = await window.electronAPI.searchFiles(rootPath, keywords[0])
-      for (const p of nameHits.slice(0, 10)) {
-        if (DOC_FILE_RE.test(p)) continue // 笔记/文档只在显式点名时才带
-        if (BINARY_FILE_RE.test(p)) continue // 二进制/图片没有可读片段
-        matches.push({ path: p, score: 10 })
-      }
-    } catch { /* ignore */ } finally {
-      console.timeEnd(`[检索] searchFiles "${keywords[0]}" @ ${rootPath}`)
-    }
-  }
-
-  // 2) Content keyword search — FIRST keyword only. Each searchInFiles is a
-  //    full project walk (read every matching file + regex every line); the
-  //    recall gained from the 2nd/3rd keywords doesn't justify tripling that
-  //    cost on every message. (The cache above makes repeated queries free.)
   if (keywords.length > 0 && allowSearch) {
     const kw = keywords[0]
-    console.time(`[检索] searchInFiles "${kw}" @ ${rootPath}`)
-    try {
-      const hits = await window.electronAPI.searchInFiles(rootPath, kw, {
-        filePattern: SOURCE_EXTENSIONS,
-        caseSensitive: false,
-      })
-      for (const hit of hits.slice(0, 20)) {
-        if (DOC_FILE_RE.test(hit.filePath)) continue // 同上：笔记不进自动检索
-        matches.push({
-          path: hit.filePath,
-          line: hit.lineNumber,
-          content: hit.lineContent,
-          score: 5,
+    // 两个检索彼此独立，并行发出：不要让文件名搜索的耗时叠加在内容搜索前面。
+    // 内容搜索只取前 20 条（maxResults），自动检索的收益在「找到相关文件」，
+    // 不需要把几百行匹配都塞进提示词。
+    const [nameHits, contentHits] = await Promise.all([
+      window.electronAPI.searchFiles(rootPath, kw).catch(() => [] as string[]),
+      window.electronAPI
+        .searchInFiles(rootPath, kw, {
+          filePattern: SOURCE_EXTENSIONS,
+          caseSensitive: false,
+          mode: 'content',
+          maxResults: 20,
         })
-      }
-    } catch { /* ignore */ } finally {
-      console.timeEnd(`[检索] searchInFiles "${kw}" @ ${rootPath}`)
+        .catch(() => [] as any[]),
+    ])
+
+    // 1) File-name matches (highest signal)
+    for (const p of nameHits.slice(0, 10)) {
+      if (DOC_FILE_RE.test(p)) continue // 笔记/文档只在显式点名时才带
+      if (BINARY_FILE_RE.test(p)) continue // 二进制/图片没有可读片段
+      matches.push({ path: p, score: 10 })
+    }
+
+    // 2) Content keyword matches — open a small window around the keyword
+    for (const hit of contentHits.slice(0, 20)) {
+      if (DOC_FILE_RE.test(hit.filePath)) continue // 同上：笔记不进自动检索
+      matches.push({
+        path: hit.filePath,
+        line: hit.lineNumber,
+        content: hit.lineContent,
+        score: 5,
+      })
     }
   }
 

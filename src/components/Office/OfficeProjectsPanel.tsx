@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, useEffect } from 'react'
-import { useChatStore, isGhostSession, sessionLastUserActivity } from '@/stores/chatStore'
+import { useChatStore, isGhostSession, sessionLastUserActivity, sessionMessageCount } from '@/stores/chatStore'
 import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
@@ -738,7 +738,7 @@ export default function OfficeProjectsPanel() {
                                 handleSelectTask(s.id)
                               }, 250)
                             }}
-                            title={`${s.title || t('chat.untitled')} · ${s.messages.length} ${t('office.messagesCount')}`}
+                            title={`${s.title || t('chat.untitled')} · ${sessionMessageCount(s)} ${t('office.messagesCount')}`}
                             className="w-full flex items-center gap-2 py-1.5 px-1 text-left transition-colors hover:bg-[#F4F4F5]"
                           >
                             <span className="shrink-0 flex" style={{ color: MONO.t3 }}>
@@ -751,7 +751,7 @@ export default function OfficeProjectsPanel() {
                                 {s.title || t('chat.untitled')}
                               </span>
                               <span className="block truncate" style={{ fontSize: 10, color: MONO.t3 }}>
-                                {fmtRelative(sessionLastUserActivity(s))} · {s.messages.length} {t('office.messagesCount')}
+                                {fmtRelative(sessionLastUserActivity(s))} · {sessionMessageCount(s)} {t('office.messagesCount')}
                               </span>
                             </span>
                           </button>

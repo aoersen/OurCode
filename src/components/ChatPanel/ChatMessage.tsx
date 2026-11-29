@@ -6,7 +6,7 @@ import { useMemoryStore } from '@/stores/memoryStore'
 import { useUIStore } from '@/stores/uiStore'
 import { EXHAUSTED_MARKER } from '@shared/constants'
 import MarkdownRenderer from '../Common/MarkdownRenderer'
-import ThinkingSection from './ThinkingSection'
+import { ThinkingRow } from './ProcessStepRow'
 import ToolStepRow from './ToolStepRow'
 import AgentProcessBlock from './AgentProcessBlock'
 import { PlanCard } from './AgentPanel'
@@ -35,8 +35,11 @@ interface ChatMessageProps {
   renderFileChanges?: boolean
   /** 聚合模式：同一气泡（turn）内全部 assistant 消息。传入时 `message` 约定为
    *  turn 的最后一条（最终回答 / run 徽章 / 编辑 / 操作均作用于它），思考与
-   *  工具调用合并进单个「思考与执行过程」折叠块渲染。 */
+   *  工具调用合并进单个「执行过程」步骤时间线渲染。 */
   turnMessages?: ChatMessageType[]
+  /** 该 turn 是否仍在产出（当前流式轮）。此时最后一条消息的正文还是过程旁白，
+   *  不渲染成最终回答；结束后才落到回答区。 */
+  liveTurn?: boolean
 }
 
 /**
@@ -279,7 +282,7 @@ function TokenUsagePopover({ run, model, placement = 'below' }: { run: AgentRun;
   )
 }
 
-function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onToggleSelect, hideMeta, hideActions, renderFileChanges, turnMessages }: ChatMessageProps) {
+function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onToggleSelect, hideMeta, hideActions, renderFileChanges, turnMessages, liveTurn }: ChatMessageProps) {
   const [isEditing, setIsEditing] = useState(false)
   const [editContent, setEditContent] = useState(message.content)
   const [remembered, setRemembered] = useState(false)
@@ -445,10 +448,16 @@ function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onTogg
   const isExhausted = isAssistant && message.content.startsWith(EXHAUSTED_MARKER)
   // submit_plan renders its PlanCard inline after the tool rows (see below)。
   // 聚合模式下 turn 内任意一轮提交过计划都会渲染计划卡——计划批准是用户操作，
-  // 不放进「思考与执行过程」折叠块内。
+  // 不放进「执行过程」折叠块内。
   const hasSubmittedPlan = isAssistant && (message.toolCalls || []).some((tc) => tc.name === 'submit_plan')
   const turnHasSubmittedPlan =
     !!turnMessages && turnMessages.some((m) => (m.toolCalls || []).some((tc) => tc.name === 'submit_plan'))
+  // 这一轮跑过工具 → 回答区上方加「回答」分隔：把「过程」和「结论」钉死分开，
+  // 避免最终回答直接接在灰字过程后面、看不出从哪里开始。
+  const turnHasTools = !!turnMessages && turnMessages.some((m) => (m.toolCalls || []).length > 0)
+  // 仍在产出时最后一条消息的正文属于过程旁白（AgentProcessBlock 内渲染），
+  // 不能在下面再按最终回答渲染一遍。
+  const showAnswer = !liveTurn
 
   // Checkpoints tied to this assistant message → "回滚修改".
   // The store's checkpoint list is per active session — scope defensively by
@@ -471,7 +480,7 @@ function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onTogg
   if (isTool) return null
 
   // 已编辑指示 + 正文/编辑态 —— 聚合模式与逐条模式共用，但顺序不同：
-  // 聚合模式下最终回答位于「思考与执行过程」折叠块下方。
+  // 聚合模式下最终回答位于「执行过程」折叠块下方。
   const editedIndicator = message.editedAt && (
     <div className="text-[11px] text-nova-text-muted italic">{t('chat.edited')}</div>
   )
@@ -583,9 +592,12 @@ function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onTogg
                 messages={turnMessages.slice(0, -1)}
                 sessionId={sessionId}
                 defaultExpanded={false}
+                /* 失败轮被 slice 掉了，保留下来的最后一条正文仍是过程旁白，
+                   不是最终回答 —— 按「未定稿」处理，别把这段旁白吞掉。 */
+                unsettled
               />
             )}
-            {message.thinking && <ThinkingSection thinking={message.thinking} />}
+            {message.thinking && <ThinkingRow thinking={message.thinking} />}
             {/* Partial output of the failing round. When no text was streamed,
                 content holds the friendly error message and the card shows it
                 — don't render it twice. */}
@@ -611,22 +623,38 @@ function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onTogg
                 />
               </div>
             ) : (
-              /* Assistant — linear transcript (极简纯净版): content floats on
-                  the canvas as individual rows — 可折叠「思考与执行过程」区块 →
-                  markdown 正文/结论 → plan card, no aggregated card. */
+              /* Assistant — linear transcript (极简纯净版): 可折叠「执行过程」
+                  时间线 → markdown 最终回答 → plan card。 */
               <div className="flex flex-col gap-2">
                 {turnMessages ? (
-                  /* 聚合模式：turn 内所有轮次的思考与工具调用合并进单个
-                     「思考与执行过程」折叠块，最终回答渲染在块下方 */
+                  /* 聚合模式：turn 内所有轮次合并成一条步骤时间线（思考/旁白/工具
+                     都在块内），最终回答渲染在块下方。liveTurn 时最后一条正文还是
+                     过程旁白，回答区暂不渲染，等定稿后再落到下方。 */
                   <>
                     <AgentProcessBlock
                       messages={turnMessages}
                       sessionId={sessionId}
-                      defaultExpanded={isSessionRunning}
+                      defaultExpanded={!!liveTurn}
+                      unsettled={liveTurn}
+                      continuesBelow={liveTurn}
                     />
                     {editedIndicator}
-                    {contentBlock}
-                    {/* Submitted plan — rendered OUTSIDE the 思考与执行过程
+                    {showAnswer && (
+                      <>
+                        {/* 有工具调用的轮次：回答区前加一条「回答」分隔线，把过程
+                            与结论分开；纯聊天（无工具）不挂标签，避免噪音。 */}
+                        {turnHasTools && message.content.trim().length > 0 && (
+                          <div className="mt-1 flex items-center gap-2">
+                            <span className="shrink-0 text-[10px] font-semibold uppercase tracking-[0.08em] text-nova-text-muted">
+                              {t('chat.answerLabel')}
+                            </span>
+                            <span className="h-px flex-1 bg-nova-border/60" aria-hidden />
+                          </div>
+                        )}
+                        {contentBlock}
+                      </>
+                    )}
+                    {/* Submitted plan — rendered OUTSIDE the 执行过程
                         block: plan approval is a user decision, not part of
                         the model's thinking/tool-execution process. */}
                     {turnHasSubmittedPlan && <PlanCard sessionId={sessionId} />}
@@ -638,7 +666,7 @@ function ChatMessageInner({ message, sessionId, isSelectMode, isSelected, onTogg
                         （思考 → 文字 → 工具），一眼看出每轮思考与工具的关系。
                         默认折叠：思考独白不自动展开刷屏，点击才查看。 */}
                     {message.thinking && (
-                      <ThinkingSection thinking={message.thinking} />
+                      <ThinkingRow thinking={message.thinking} />
                     )}
 
                     {editedIndicator}
@@ -797,6 +825,7 @@ function chatMessagePropsEqual(prev: ChatMessageProps, next: ChatMessageProps): 
   if (prev.hideMeta !== next.hideMeta) return false
   if (prev.hideActions !== next.hideActions) return false
   if (prev.renderFileChanges !== next.renderFileChanges) return false
+  if (prev.liveTurn !== next.liveTurn) return false
   const a = prev.turnMessages
   const b = next.turnMessages
   if (a === b) return true

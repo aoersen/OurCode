@@ -4,11 +4,12 @@ import { useEditorStore } from '@/stores/editorStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useConfigStore } from '@/stores/configStore'
-import { registerModel, unregisterModel, getModel, getRegisteredPaths, takeLoader, trackLoad, fileUri } from '@/editor/modelRegistry'
+import { registerModel, unregisterModel, getModel, getRegisteredPaths, takeLoader, trackLoad } from '@/editor/modelRegistry'
 import { ensureLanguageService, OURCODE_DARK_THEME, OURCODE_LIGHT_THEME } from '@/editor/monacoSetup'
 import { getFileViewMode, type FileViewMode } from '@/editor/fileViews'
 import { setPendingVibeReplace } from '@/services/vibeReplace'
-import { attachLsp, detachLsp } from '@/services/lsp/lspClient'
+import { attachLsp, detachLsp, ensureLspDiagnosticsSubscription } from '@/services/lsp/lspClient'
+import { ensureProblemsSubscription } from '@/stores/problemsStore'
 import BreadcrumbBar from './BreadcrumbBar'
 import DiffView from './DiffView'
 import GitDiffEditor from './GitDiffEditor'
@@ -140,6 +141,15 @@ export default function EditorContainer({ panelId }: EditorContainerProps) {
   const hasPreview = viewMode === 'html' || viewMode === 'markdown' || viewMode === 'image'
   const [layout, setLayoutState] = useState<PreviewLayout>('split')
   const [refreshToken, setRefreshToken] = useState(0)
+
+  // Monaco-only subscriptions live here instead of App's startup effect: the
+  // marker stream and LSP diagnostics cannot produce anything before an editor
+  // exists, and importing them from App pulled the whole Monaco chunk into the
+  // first paint.
+  useEffect(() => {
+    void ensureProblemsSubscription()
+    void ensureLspDiagnosticsSubscription()
+  }, [])
 
   useEffect(() => {
     // A stale 'split' (e.g. remembered from a markdown tab) is clamped for
@@ -430,7 +440,7 @@ export default function EditorContainer({ panelId }: EditorContainerProps) {
       let model = getModel(activeFilePath)
 
       if (!model) {
-        const uri = fileUri(activeFilePath)
+        const uri = monaco.Uri.file(activeFilePath)
         // Start empty; a registered stream loader fills it chunk by chunk so large
         // files load without freezing the UI. Large files are plain text (no
         // syntax highlighting) — see PLAINTEXT_THRESHOLD_BYTES.

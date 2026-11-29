@@ -12,10 +12,12 @@
  * conversation and the normal chat panel takes over.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useChatStore } from '@/stores/chatStore'
+import { useChatStore, sessionMessageCount } from '@/stores/chatStore'
 import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
+import { useImageAttachments } from '@/hooks/useImageAttachments'
+import { basename, isPathInside, makeFileLink } from '@/utils/fileRefs'
 import { useWelcomeEnv, useWelcomeProjects } from './useWelcomeData'
 import { useWelcomeModelPicker } from './useWelcomeModelPicker'
 import { projectName, type WelcomeProjectSummary } from './welcomeUtils'
@@ -53,6 +55,14 @@ export default function WelcomeHub() {
   const [switcherOpen, setSwitcherOpen] = useState(false)
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
+  // A screenshot can be the whole request before a session exists, so the
+  // launch pad stages images exactly like the chat composer does.
+  const { images, addImageFiles, removeImage, clearImages } = useImageAttachments()
+  const addImages = useCallback((files: File[]) => { void addImageFiles(files) }, [addImageFiles])
+  const [contextFiles, setContextFiles] = useState<string[]>([])
+  /** path → isDirectory, resolved lazily via fs:stat so chips show a folder
+   *  icon and the sent markdown link gets a trailing slash. */
+  const [dirMap, setDirMap] = useState<Record<string, boolean>>({})
   const composerRef = useRef<HTMLDivElement>(null)
   // Model choice belongs to the page, not to Settings: the picker edits the
   // same "last model per provider" slot a new session is seeded from.
@@ -89,7 +99,7 @@ export default function WelcomeHub() {
   const bindPendingSession = useCallback((path: string | null) => {
     const chat = useChatStore.getState()
     const active = chat.sessions.find((s) => s.id === chat.activeSessionId)
-    if (active && active.messages.length === 0) {
+    if (active && sessionMessageCount(active) === 0 && active.messagesLoaded !== false) {
       chat.rebindPendingSessionProject(active.id, path ?? undefined)
     }
     if (path) useUIStore.getState().setRootPath(path)
@@ -119,7 +129,7 @@ export default function WelcomeHub() {
     (path: string) => {
       const chat = useChatStore.getState()
       const active = chat.sessions.find((s) => s.id === chat.activeSessionId)
-      const pending = active && active.messages.length === 0
+      const pending = active && sessionMessageCount(active) === 0 && active.messagesLoaded !== false
       const next = projects.find((p) => p.path !== path)?.path ?? null
 
       useUIStore.getState().removeProject(path)
@@ -135,11 +145,74 @@ export default function WelcomeHub() {
     [bindPendingSession, projects, selectedPath],
   )
 
+  const removeContextFile = useCallback((path: string) => {
+    setContextFiles((prev) => prev.filter((p) => p !== path))
+    setDirMap((m) => {
+      const { [path]: _drop, ...rest } = m
+      return rest
+    })
+  }, [])
+
+  /** Attach dropped files as chips. A path dragged out of the app's own file
+   *  tree is already visible to the user, so `trusted` skips the native
+   *  permission dialog; OS drops outside the selected project still need the
+   *  same one-time read grant the chat composer asks for. */
+  const addContextFiles = useCallback(async (paths: string[], opts?: { trusted?: boolean }) => {
+    const root = selectedPath ?? useUIStore.getState().rootPath ?? ''
+    const unique = [...new Set(paths.filter(Boolean))]
+    if (unique.length === 0) return
+
+    let keep = unique
+    if (!opts?.trusted) {
+      // The session's project edit mode shapes the native permission dialog
+      // (per-file vs. with a session-wide option); it never grants anything.
+      const editMode = useChatStore.getState().getActiveSession()?.projectEditMode || 'confirm_before_change'
+      const granted = new Set<string>()
+      for (const p of unique) {
+        if (isPathInside(p, root)) {
+          granted.add(p)
+          continue
+        }
+        let ok = false
+        try {
+          ok = await window.electronAPI.requestFileTrust(p, editMode)
+        } catch {
+          ok = false
+        }
+        if (!ok) {
+          useUIStore.getState().showNotification(t('chat.fileTrustDenied', { name: basename(p) }), 'warning')
+          continue
+        }
+        granted.add(p)
+      }
+      keep = unique.filter((p) => granted.has(p))
+    }
+    if (keep.length === 0) return
+
+    setContextFiles((prev) => [...new Set([...prev, ...keep])])
+    for (const p of keep) {
+      if (!isPathInside(p, root)) continue
+      window.electronAPI
+        .stat(p)
+        .then((s) => {
+          if (!s?.isDirectory) return
+          setDirMap((m) => (m[p] ? m : { ...m, [p]: true }))
+        })
+        .catch(() => { /* unreadable — stays a file chip */ })
+    }
+  }, [selectedPath, t])
+
   // A session is created lazily on the first send — opening the app must not
-  // litter the session list with empty conversations.
+  // litter the session list with empty conversations. An image or an attached
+  // file alone counts as a message: "what is this?" is often implicit.
   const send = useCallback(async () => {
     const text = input.trim()
-    if (!text || sending) return
+    // Attached files travel as markdown links (same as the chat composer):
+    // [name](./relative/path) inside the project, [name](abs) outside.
+    const root = selectedPath ?? ''
+    const links = contextFiles.map((f) => makeFileLink(f, root, dirMap[f] === true))
+    const content = [text, links.join('  ')].filter(Boolean).join('  ')
+    if ((!content && images.length === 0) || sending) return
 
     const configId = useConfigStore.getState().activeConfigGroupId
     if (!configId) {
@@ -152,7 +225,7 @@ export default function WelcomeHub() {
       const chat = useChatStore.getState()
       const active = chat.sessions.find((s) => s.id === chat.activeSessionId)
       let sessionId: string
-      if (active && active.messages.length === 0) {
+      if (active && sessionMessageCount(active) === 0 && active.messagesLoaded !== false) {
         // The page owns this unused conversation — make sure it starts in the
         // project the user actually has selected right now.
         chat.rebindPendingSessionProject(active.id, selectedPath ?? undefined)
@@ -161,11 +234,14 @@ export default function WelcomeHub() {
         sessionId = chat.createSession(configId, selectedPath ?? undefined)
       }
       setInput('')
-      await useChatStore.getState().sendMessage(sessionId, text)
+      setContextFiles([])
+      setDirMap({})
+      clearImages()
+      await useChatStore.getState().sendMessage(sessionId, content, contextFiles, images)
     } finally {
       setSending(false)
     }
-  }, [input, sending, selectedPath])
+  }, [input, images, sending, selectedPath, contextFiles, dirMap, clearImages])
 
   const fill = useCallback((text: string) => {
     setInput(text)
@@ -239,6 +315,13 @@ export default function WelcomeHub() {
             modelChipRef={modelChipRef}
             projectName={selectedProject?.name ?? ''}
             onOpenProjectSwitcher={() => setSwitcherOpen(true)}
+            images={images}
+            onAddImages={addImages}
+            onRemoveImage={removeImage}
+            contextFiles={contextFiles}
+            rootPath={selectedPath ?? ''}
+            onAddContextFiles={addContextFiles}
+            onRemoveContextFile={removeContextFile}
             autoFocus
           />
         </div>

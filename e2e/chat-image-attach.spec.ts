@@ -71,8 +71,8 @@ test('图片附件：选择 → 缩略图 → 移除 → 发送并落库', async
 
   const { app, win } = await launchSandbox(userData)
   try {
-    // 图片附件属于真实对话的 ChatInput；新建的空会话落在欢迎对话页（没有附件
-    // 控件），所以先种一条已发过消息的会话，让聊天面板成为活动界面。
+    // This case exercises the running conversation's composer (ChatInput).
+    // The empty-session launch pad has its own case below.
     await win.evaluate(async (group) => {
       const api = (window as any).electronAPI
       await api.saveSession({
@@ -199,5 +199,129 @@ test('图片附件：选择 → 缩略图 → 移除 → 发送并落库', async
     await app.close()
     rmSync(userData, { recursive: true, force: true })
     rmSync(shotDir, { recursive: true, force: true })
+  }
+})
+
+test('欢迎页：粘贴/拖入图片、文件树拖文件 → 首发落库', async () => {
+  test.setTimeout(120000)
+  const userData = mkdtempSync(join(tmpdir(), 'welcome-image-ud-'))
+  // Simulates a node dragged out of the left file tree. It only travels in the
+  // custom MIME type, never in dataTransfer.files.
+  const TREE_FILE = 'D:\\gitee\\magic\\README.md'
+
+  const { app, win } = await launchSandbox(userData)
+  try {
+    // Nothing seeded: no session means the welcome launch pad is the surface.
+    const textarea = win.locator('textarea[data-ai-input]')
+    await expect(textarea).toBeVisible({ timeout: 10000 })
+    await expect(win.locator('input[type=file][accept*="image"]')).toHaveCount(1)
+
+    const thumb = (name: string) => win.locator(`img[alt="${name}"]`)
+
+    // Ctrl/Cmd+V with a screenshot on the clipboard must stage it.
+    await win.evaluate(async () => {
+      const bytes = Uint8Array.from(
+        atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='),
+        (c) => c.charCodeAt(0),
+      )
+      const dt = new DataTransfer()
+      dt.items.add(new File([bytes], 'pasted.png', { type: 'image/png' }))
+      document.querySelector('textarea[data-ai-input]')!.dispatchEvent(
+        new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }),
+      )
+    })
+    await expect(thumb('pasted.png')).toBeVisible()
+
+    // Dropping anywhere else on the page (not just the box) must still land in
+    // the composer — the drag over the greeting is the common path.
+    await win.evaluate(async () => {
+      const bytes = Uint8Array.from(
+        atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='),
+        (c) => c.charCodeAt(0),
+      )
+      const dt = new DataTransfer()
+      dt.items.add(new File([bytes], 'dropped.png', { type: 'image/png' }))
+      const target = document.querySelector('h1')!
+      target.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }))
+    })
+    await expect(thumb('dropped.png')).toBeVisible()
+
+    // A file dragged out of the app's own tree becomes a path chip. It carries
+    // the custom MIME type only (no File objects), so this exercises the
+    // internal-drag branch rather than the OS-file branch.
+    await win.evaluate((treePath) => {
+      const dt = new DataTransfer()
+      dt.setData('application/x-ourcode-path', treePath)
+      dt.setData('text/plain', treePath)
+      const target = document.querySelector('h1')!
+      target.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }))
+    }, TREE_FILE)
+    await expect(win.getByTitle(TREE_FILE)).toBeVisible()
+
+    // Images + a file alone are a complete message — no typed text required.
+    const send = win.locator('.chat-input-box button[aria-label="发送"]')
+    await expect(send).toBeEnabled()
+    await send.click()
+
+    // The demo key is invalid, so the run itself fails; the user message and
+    // its attachments must already be durable by then.
+    const readMessage = () =>
+      win.evaluate(async () => {
+        const sessions = await (window as any).electronAPI.getSessions()
+        const msgs = sessions.flatMap((s: any) => s.messages || [])
+        const msg = msgs.find((m: any) => m.attachments?.length)
+        return msg
+          ? {
+              content: msg.content,
+              contextFiles: msg.contextFiles || [],
+              names: msg.attachments.map((a: any) => a.name),
+            }
+          : null
+      })
+
+    await expect.poll(readMessage, { timeout: 20000, message: 'welcome message never became durable' }).not.toBeNull()
+    const sent = await readMessage()
+    expect(sent!.names).toEqual(['pasted.png', 'dropped.png'])
+    expect(sent!.contextFiles).toEqual([TREE_FILE])
+    expect(sent!.content).toContain('README.md')
+  } finally {
+    await app.close()
+    rmSync(userData, { recursive: true, force: true })
+  }
+})
+
+test('欢迎页：从左侧文件树真实拖拽文件 → chip', async () => {
+  test.setTimeout(150000)
+  const userData = mkdtempSync(join(tmpdir(), 'welcome-tree-ud-'))
+  const projectDir = mkdtempSync(join(tmpdir(), 'welcome-tree-proj-'))
+  writeFileSync(join(projectDir, 'notes.md'), '# hello', 'utf-8')
+
+  const { app, win } = await launchSandbox(userData)
+  try {
+    // Open a real workspace through the patched folder dialog, then drop a real
+    // tree node onto the composer with actual mouse events — this exercises the
+    // dragstart payload and Chromium's effectAllowed negotiation, which the
+    // synthetic DataTransfer case above cannot.
+    await app.evaluate(({ dialog }, folder) => {
+      ;(dialog as any).showOpenDialog = async () => ({ canceled: false, filePaths: [folder] })
+    }, projectDir)
+    await win.keyboard.press('Control+o')
+    await win.waitForTimeout(1500)
+    const projName = projectDir.split(/[/\\]/).pop() || ''
+    const card = win.locator(`div.group:has-text("${projName}")`).first()
+    await expect(card).toBeVisible({ timeout: 8000 })
+    await card.dblclick()
+    await expect(win.locator('#file-tree-root')).toBeVisible({ timeout: 8000 })
+    const node = win.locator('#file-tree-root').getByText('notes.md', { exact: true }).first()
+    await expect(node).toBeVisible({ timeout: 8000 })
+
+    await win.dragAndDrop('#file-tree-root >> text=notes.md', '[data-welcome-drop]')
+    await expect(win.getByTitle(join(projectDir, 'notes.md'))).toBeVisible({ timeout: 5000 })
+  } finally {
+    await app.close()
+    rmSync(userData, { recursive: true, force: true })
+    rmSync(projectDir, { recursive: true, force: true })
   }
 })
