@@ -72,17 +72,35 @@ export default function SettingsLayout({
   const flatTabs = groups.flatMap((g) => g.items)
   const current = flatTabs.find((t) => t.key === activeTab) ?? flatTabs[0]
 
-  // Escape closes; Tab is trapped inside the dialog.
+  // 打开时把焦点收进弹窗：否则从菜单项打开时，被点击的按钮随即卸载，
+  // 焦点落回 <body>，弹窗内的按键监听（Escape / Tab 陷阱）全部失效。
+  useEffect(() => {
+    dialogRef.current?.focus()
+  }, [])
+
+  // Escape 监听挂在 document 上，焦点在弹窗外（例如落回 <body>）时也能关闭。
+  // 嵌套弹窗（输入框、模型配置等）自己处理 Escape：事件源位于别的 dialog
+  // 内部时不关闭设置。
+  useEffect(() => {
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      const node = dialogRef.current
+      if (!node) return
+      const source = e.target instanceof Element ? e.target.closest('[role="dialog"]') : null
+      if (source && !node.contains(source)) return
+      e.preventDefault()
+      e.stopPropagation()
+      onClose()
+    }
+    document.addEventListener('keydown', onEscape)
+    return () => document.removeEventListener('keydown', onEscape)
+  }, [onClose])
+
+  // Tab is trapped inside the dialog.
   useEffect(() => {
     const node = dialogRef.current
     if (!node) return undefined
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        onClose()
-        return
-      }
       if (e.key !== 'Tab') return
       const focusables = Array.from(
         node.querySelectorAll<HTMLElement>(

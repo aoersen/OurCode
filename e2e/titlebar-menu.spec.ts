@@ -158,7 +158,9 @@ test.describe('title bar dropdown layering', () => {
       await dismissOnboarding(win)
 
       const dialog = win.locator('[role="dialog"][aria-labelledby="settings-dialog-title"]')
-      const activeTab = dialog.locator('[role="tab"][aria-selected="true"]')
+      // 只取左侧导航的活动 tab：部分页面（功能 → 插件分区）内部也有 tab，
+      // 不限定 tablist 会命中多个 [aria-selected="true"]。
+      const activeTab = dialog.locator('[role="tablist"][aria-label="设置分类"] [role="tab"][aria-selected="true"]')
 
       // ① 扩展 → 技能：设置直接落在「技能」页
       await openMenu(win, EXTENSIONS_MENU)
