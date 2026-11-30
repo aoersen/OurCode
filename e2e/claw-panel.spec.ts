@@ -38,8 +38,8 @@ test.describe('Claw 渠道接入面板', () => {
       for (const label of ['微信', '企业微信', 'QQ', '飞书', 'Telegram']) {
         await expect(win.locator(`text=${label}`).first()).toBeVisible({ timeout: 10_000 })
       }
-      // 接入控制区块与底部网关状态行
-      await expect(win.locator('text=ACCESS CONTROL').first()).toBeVisible()
+      // 接入控制与底部网关状态行
+      await expect(win.locator('text=接入控制').first()).toBeVisible()
       await expect(win.locator('text=/Claw 网关/').first()).toBeVisible()
       // 状态徽章来自主进程（默认只有微信启用 → 其余显示「已停用」）
       await expect(win.locator('text=已停用').first()).toBeVisible()
@@ -51,13 +51,13 @@ test.describe('Claw 渠道接入面板', () => {
     }
   })
 
-  test('设置页的凭据字段极简：每个渠道最多两个输入框，没有回调/密钥类字段', async () => {
+  test('渠道页的凭据字段极简：每个渠道最多两个输入框，没有回调/密钥类字段', async () => {
     const { app } = await launchApp()
     try {
       const win = await app.firstWindow()
       await dismissOnboarding(win)
       await win.click('button[title="设置"], button[aria-label="设置"]')
-      await win.click('text=功能')
+      await win.locator('button[role="tab"]', { hasText: '渠道接入' }).first().click()
       await win.waitForTimeout(600)
 
       // 凭据表单：每个字段是一个 <label> 包着 <input>，第一个 <span> 就是字段名
@@ -70,7 +70,7 @@ test.describe('Claw 渠道接入面板', () => {
             .filter(Boolean),
         )
 
-      await win.click('text=企业微信')
+      await win.locator('aside button', { hasText: '企业微信' }).first().click()
       await win.waitForTimeout(300)
       const wecom = await fieldLabels()
       expect(wecom).toHaveLength(2)
@@ -79,18 +79,19 @@ test.describe('Claw 渠道接入面板', () => {
       // 回调那套配置（企业微信其他接入方式才需要）不该出现在这里
       expect(wecom.join(' ')).not.toMatch(/CorpID|AgentId|EncodingAESKey|Token|端口|回调地址/)
 
-      await win.click('text=Telegram')
+      await win.locator('aside button', { hasText: 'Telegram' }).first().click()
       await win.waitForTimeout(300)
       const tg = await fieldLabels()
       expect(tg).toHaveLength(1)
       expect(tg[0]).toContain('Bot Token')
 
-      await win.click('text=QQ')
+      await win.locator('aside button', { hasText: 'QQ' }).first().click()
       await win.waitForTimeout(300)
       const qq = await fieldLabels()
-      // 两个凭据 + 一个沙箱开关
-      expect(qq).toHaveLength(3)
+      // 两个凭据输入 + 一个沙箱开关（开关不是 label 包 input）
+      expect(qq).toHaveLength(2)
       expect(qq.join(' ')).not.toMatch(/回调|密钥|端口/)
+      await expect(win.locator('button[role="switch"][aria-label="沙箱环境"]').first()).toBeVisible()
 
       // 连接方式必须在界面上写清楚（用户不该去翻文档才知道不用回调地址）
       expect(await win.evaluate(() => document.body.innerText)).toContain('长连接')
@@ -99,7 +100,7 @@ test.describe('Claw 渠道接入面板', () => {
     }
   })
 
-  test('凭据不全时能从面板直接跳到该渠道的设置表单', async () => {
+  test('启用未配置的渠道后，凭据表单直接出现在右侧', async () => {
     const { app } = await launchApp()
     try {
       const win = await app.firstWindow()
@@ -107,21 +108,14 @@ test.describe('Claw 渠道接入面板', () => {
       await win.locator('button[title="设置"]').first().click()
       await win.locator('button[role="tab"]', { hasText: '渠道接入' }).first().click()
 
-      // 启用企业微信（默认关闭，且没有凭据）→ 卡片上应出现提示 + 直达入口
-      const wecomToggle = win.locator('button[aria-label="启用/停用 企业微信"]').first()
+      // 企业微信默认关闭且没有凭据；在渠道列表里启用它
+      const wecomToggle = win.locator('button[role="switch"][aria-label="启用/停用 企业微信"]').first()
       await wecomToggle.click()
-      await expect(win.locator('text=凭据未配置完整').first()).toBeVisible({ timeout: 8000 })
-      const jump = win.locator('button:has-text("去设置")').first()
-      await expect(jump).toBeVisible()
 
-      // 点「去设置」→ 设置面板打开，且直接落在该渠道的表单上（而不是默认的 API 配置页）
-      await jump.click()
-      await expect(win.locator('text=Claw 渠道接入').first()).toBeVisible({ timeout: 8000 })
-      await expect(
-        win.locator('input[placeholder*="智能机器人"]').first(),
-      ).toBeVisible({ timeout: 8000 })
-      // 表单是这个渠道的（有机器人 ID 字段），不是别的渠道
+      // 不再需要「去设置」跳转：凭据表单就在同一页右侧
+      await expect(win.locator('text=接入凭据').first()).toBeVisible({ timeout: 8000 })
       await expect(win.locator('label:has-text("机器人 ID")').first()).toBeVisible()
+      await expect(win.locator('text=未配置').first()).toBeVisible()
     } finally {
       await app.close()
     }

@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 
-import { CLAW_CHANNEL_IDS } from '@shared/claw'
+import { CLAW_CHANNEL_IDS, CLAW_CHANNELS } from '@shared/claw'
 import type {
   ClawAgentState,
   ClawChannelConfig,
@@ -68,6 +68,10 @@ interface ClawStoreState {
   initialized: boolean
   /** Claw Agent 状态（沙盒/工作区/审批模式/模型/记忆）。 */
   agentState: ClawAgentState | null
+  /** 扫码登录弹窗当前展示的渠道；null = 关闭。关掉弹窗不会中断登录。 */
+  loginDialog: ClawChannelId | null
+  openLoginDialog: (id: ClawChannelId) => void
+  closeLoginDialog: () => void
 
   /** 一次性接线：拉取初始状态并订阅主进程事件；返回取消函数。 */
   init: () => () => void
@@ -98,6 +102,10 @@ export const useClawStore = create<ClawStoreState>((set, get) => {
     drops: [],
     initialized: false,
     agentState: null,
+    loginDialog: null,
+
+    openLoginDialog: (id) => set({ loginDialog: id }),
+    closeLoginDialog: () => set({ loginDialog: null }),
 
     init: () => {
       if (get().initialized) return () => {}
@@ -121,11 +129,13 @@ export const useClawStore = create<ClawStoreState>((set, get) => {
             patchChannel(id, {
               state,
               ...(state === 'loggingIn'
-                ? { scanned: false, needVerifyCode: false, verifyBlocked: false, notice: null }
+                ? { scanned: false, needVerifyCode: false, verifyBlocked: false, notice: null, lastError: null }
                 : {}),
               ...(state === 'connected'
                 ? { qrUrl: null, scanned: false, needVerifyCode: false, verifyBlocked: false, notice: null, lastError: null }
                 : {}),
+              // 停止后二维码已经无意义：留在弹窗里会让用户扫一个死码。
+              ...(state === 'stopped' ? { qrUrl: null, scanned: false, needVerifyCode: false, verifyBlocked: false } : {}),
             })
             // 面板头部的徽标与指标读 hub；只更新 channels 会让「在线渠道」停在旧值。
             set((s) =>
@@ -187,7 +197,9 @@ export const useClawStore = create<ClawStoreState>((set, get) => {
           channels[status.id] = {
             ...channels[status.id],
             state: status.state,
-            lastError: status.lastError ?? channels[status.id].lastError,
+            // 主进程是唯一事实来源：错误已清掉（重新登录/重连成功）时本地也要清，
+            // 否则卡片会把上一条历史错误当成当前故障一直显示。
+            lastError: status.lastError ?? null,
           }
         }
         return { hub, channels }
@@ -226,11 +238,53 @@ export const useClawStore = create<ClawStoreState>((set, get) => {
       await window.electronAPI.setClawChannelEnabled(id, enabled)
       await get().refreshStatus()
       await get().loadConfigs()
+      if (!enabled) {
+        patchChannel(id, { qrUrl: null, scanned: false, needVerifyCode: false, verifyBlocked: false })
+        if (get().loginDialog === id) set({ loginDialog: null })
+        return
+      }
+      // 扫码渠道「启用」的下一步就是扫码：直接拉二维码并弹出登录窗，
+      // 不要等用户再猜一次该点哪里。但已有登录态会在网关启动时自动恢复，
+      // 先给它一点时间，避免每次开关渠道都被要求重新扫码。
+      const meta = CLAW_CHANNELS.find((c) => c.id === id)
+      if (meta?.loginMode === 'qr') {
+        if (get().channels[id]?.state === 'connected') return
+        for (let i = 0; i < 8; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          await get().refreshStatus()
+          const next = get().channels[id]?.state
+          if (next === 'connected' || next === 'loggingIn') return
+        }
+        // 等待期间用户可能又把开关关掉了：不要再拉起登录弹窗。
+        if (get().configs.find((c) => c.id === id)?.enabled === false) return
+        await get().startLogin(id)
+      }
     },
 
     startLogin: async (id) => {
-      patchChannel(id, { notice: null, verifyBlocked: false })
-      await window.electronAPI.clawStartLogin(id)
+      // 弹窗先开：二维码/失败原因都往这里落，用户不会再对着卡片干等。
+      set({ loginDialog: id })
+      const current = get().channels[id]
+      // 已经有一张有效的码在等扫码时再点一次「登录」应该是「查看二维码」，
+      // 不能把码清掉——网关对 loggingIn 状态会忽略重复的 startLogin，
+      // 清掉后就再也没有新的 qr 事件，界面会卡在空白等待。
+      if (current?.state === 'loggingIn' && current.qrUrl) {
+        patchChannel(id, { notice: null, lastError: null })
+        return
+      }
+      patchChannel(id, {
+        notice: null,
+        lastError: null,
+        qrUrl: null,
+        scanned: false,
+        needVerifyCode: false,
+        verifyBlocked: false,
+      })
+      const res = await window.electronAPI.clawStartLogin(id)
+      if (res && res.ok === false) {
+        const message = res.error || '无法开始扫码登录，请先启用渠道后重试。'
+        patchChannel(id, { notice: message, lastError: message })
+      }
     },
 
     submitVerifyCode: async (id, code) => {
@@ -241,7 +295,8 @@ export const useClawStore = create<ClawStoreState>((set, get) => {
 
     logout: async (id) => {
       await window.electronAPI.clawLogout(id)
-      patchChannel(id, { qrUrl: null, scanned: false, needVerifyCode: false, verifyBlocked: false, notice: null })
+      patchChannel(id, { qrUrl: null, scanned: false, needVerifyCode: false, verifyBlocked: false, notice: null, lastError: null })
+      if (get().loginDialog === id) set({ loginDialog: null })
     },
 
     sendText: (id, to, text, contextToken, final) =>

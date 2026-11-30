@@ -3,6 +3,7 @@ import { useI18n } from '@/i18n/useI18n'
 import type { TranslationKey } from '@/i18n'
 import SubAgentProgressBlock from './SubAgentProgressBlock'
 import ToolCallDetails from './ToolCallDetails'
+import CommandStopButton from './CommandStopButton'
 import MSIcon from '@/components/Common/icons/MSIcon'
 
 export interface ToolStepRowProps {
@@ -40,6 +41,18 @@ export function toolLabelKey(toolName: string): TranslationKey | undefined {
   return TOOL_LABEL_KEYS[toolName]
 }
 
+/**
+ * 胶囊里显示的命令上限。header 只负责「一眼看出在跑什么」，完整命令在展开
+ * 详情的「命令」块里（带复制），所以这里截断不会丢信息。
+ */
+const COMMAND_HEADER_MAX = 400
+
+function commandForDisplay(tc: ToolStepRowProps['toolCall']): string {
+  const command = tc.name === 'run_command' ? tc.arguments.command : ''
+  if (typeof command !== 'string') return ''
+  return command.length > COMMAND_HEADER_MAX ? `${command.slice(0, COMMAND_HEADER_MAX)}…` : command
+}
+
 /** Extract a compact display key from a tool call's arguments */
 export function extractKey(tc: ToolStepRowProps['toolCall']): string {
   switch (tc.name) {
@@ -61,7 +74,9 @@ export function extractKey(tc: ToolStepRowProps['toolCall']): string {
     }
     case 'search_files': return tc.arguments.pattern || ''
     case 'search_in_files': return tc.arguments.query || ''
-    case 'run_command': return tc.arguments.command?.slice(0, 50) || ''
+    // 折叠表头 / 轨迹行只做单行摘要，真正的全文在工具胶囊与展开详情里；
+    // 命令比路径长得多，50 字符在多数字体下还没到行尾就被截了，放宽到 160。
+    case 'run_command': return commandForDisplay(tc).slice(0, 160)
     case 'manage_todo': return `${tc.arguments.todos?.length || 0} items`
     case 'submit_plan': return tc.arguments.title || ''
     case 'ask_user_question': return tc.arguments.question?.slice(0, 40) || ''
@@ -89,13 +104,18 @@ function summarizeResult(result: string, maxLen = 90): string {
  * 单个工具调用行（Stitch「全工具增强版」设计）：圆角胶囊
  *  = Material 图标 + mono 工具名 + 琥珀色 key chip + 分隔线 + 状态，
  *  点击展开参数/完整结果。Pending 胶囊带蓝色描边与旋转 spinner。
+ *
+ *  run_command 特殊处理：命令本身就是这一步最该看到的信息，所以不塞进
+ *  100px 的 key chip，而是占满剩余宽度（最多两行）；命令还活着时右侧多一个
+ *  「结束」按钮，走 shell:kill 只杀这条命令，不中止整轮运行。
  */
 export default function ToolStepRow({ toolCall, result, rejected, suspended = false, durationMs }: ToolStepRowProps) {
   const [expanded, setExpanded] = useState(false)
   const t = useI18n()
 
+  const isCommand = toolCall.name === 'run_command'
   const labelKey = TOOL_LABEL_KEYS[toolCall.name]
-  const key = extractKey(toolCall)
+  const key = isCommand ? commandForDisplay(toolCall) : extractKey(toolCall)
   const isPending = !result && !rejected && !suspended
   const isError = !!result?.isError || !!rejected
 
@@ -108,46 +128,64 @@ export default function ToolStepRow({ toolCall, result, rejected, suspended = fa
       ? 'border-nova-border bg-primary-container/50 hover:border-nova-accent/30'
       : 'border-nova-border bg-white dark:bg-nova-surface dark:border-white/10 hover:border-nova-accent/40 dark:hover:border-white/20'
 
+  const title =
+    isCommand && key
+      ? key
+      : isPending ? t('tool.running')
+      : suspended ? t('tool.notExecuted')
+      : rejected ? t('tool.rejected')
+      : result?.result ? summarizeResult(result.result) : undefined
+
   return (
     <div className="flex flex-col gap-1">
       {/* The chip row */}
-      <button
-        onClick={() => setExpanded(!expanded)}
-        title={
-          isPending ? t('tool.running')
-          : suspended ? t('tool.notExecuted')
-          : rejected ? t('tool.rejected')
-          : result?.result ? summarizeResult(result.result) : undefined
-        }
-        className={`inline-flex items-center gap-2 px-3 py-1 rounded-md border transition-colors select-none text-left max-w-full ${pillCls}`}
-      >
-        {/* 状态图标在前（mockup：check / sync 旋转 / close），中性灰，
-            仅 pending 用 accent */}
-        {suspended ? (
-          <span className="text-nova-text-muted text-[12px] leading-none shrink-0">–</span>
-        ) : isPending ? (
-          <MSIcon name="sync" className="text-[14px] leading-none text-nova-accent animate-spin-slow shrink-0" />
-        ) : isError ? (
-          <MSIcon name="close" className="text-[14px] leading-none text-nova-text-muted shrink-0" />
-        ) : (
-          <MSIcon name="check" className="text-[14px] leading-none text-nova-text-muted shrink-0" />
-        )}
-        <span className={`font-mono text-[13px] shrink-0 ${isPending ? 'text-nova-text-primary' : 'text-nova-text-muted'}`}>
-          {labelKey ? t(labelKey) : toolCall.name}
-        </span>
-        {key && (
-          <span className="text-[12px] text-nova-text-muted truncate max-w-[100px]">
-            {key}
+      <div className={`flex max-w-full items-start gap-1 rounded-md border transition-colors select-none ${pillCls}`}>
+        <button
+          onClick={() => setExpanded(!expanded)}
+          title={title}
+          className={`flex min-w-0 flex-1 gap-2 px-3 py-1 text-left ${isCommand ? 'items-start' : 'items-center'}`}
+        >
+          {/* 状态图标在前（mockup：check / sync 旋转 / close），中性灰，
+              仅 pending 用 accent */}
+          <span className={`flex shrink-0 ${isCommand ? 'mt-[2px]' : ''}`}>
+            {suspended ? (
+              <span className="text-nova-text-muted text-[12px] leading-none">–</span>
+            ) : isPending ? (
+              <MSIcon name="sync" className="text-[14px] leading-none text-nova-accent animate-spin-slow" />
+            ) : isError ? (
+              <MSIcon name="close" className="text-[14px] leading-none text-nova-text-muted" />
+            ) : (
+              <MSIcon name="check" className="text-[14px] leading-none text-nova-text-muted" />
+            )}
           </span>
-        )}
-        {durationMs != null && (
-          <span className="text-[11px] font-mono text-nova-text-muted/80 shrink-0" title={`${durationMs}ms`}>
-            {formatMs(durationMs)}
+          <span className={`font-mono text-[13px] shrink-0 ${isPending ? 'text-nova-text-primary' : 'text-nova-text-muted'}`}>
+            {labelKey ? t(labelKey) : toolCall.name}
           </span>
-        )}
-        {/* Chevron — 展开/收起 */}
-        <MSIcon name="expand_more" className={`text-[14px] leading-none text-nova-text-muted shrink-0 transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`} />
-      </button>
+          {key && (
+            isCommand ? (
+              // 命令占满整行、最多两行 —— 长命令也能看清跑的是什么，而不是只剩
+              // 「$a=D:\sdk\An...」。完整命令在展开详情的「命令」块里。
+              <span className="min-w-0 flex-1 font-mono text-[12px] text-nova-text-secondary break-words line-clamp-2">
+                {key}
+              </span>
+            ) : (
+              <span className="text-[12px] text-nova-text-muted truncate max-w-[100px]">
+                {key}
+              </span>
+            )
+          )}
+          {durationMs != null && (
+            <span className="text-[11px] font-mono text-nova-text-muted/80 shrink-0" title={`${durationMs}ms`}>
+              {formatMs(durationMs)}
+            </span>
+          )}
+          {/* Chevron — 展开/收起 */}
+          <MSIcon name="expand_more" className={`text-[14px] leading-none text-nova-text-muted shrink-0 transition-transform duration-200 ${isCommand ? 'mt-[1px]' : ''} ${expanded ? 'rotate-180' : ''}`} />
+        </button>
+        {/* 单条命令的强制结束 —— 只有进程真的还活着（已通过审批、已 spawn）
+            才出现；点击只杀这条命令的进程树，整轮运行继续。 */}
+        {isCommand && <CommandStopButton toolCallId={toolCall.id} className="mr-1 mt-0.5" />}
+      </div>
 
       {/* Expandable detail: args + full result */}
       {expanded && (

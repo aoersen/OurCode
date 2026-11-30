@@ -304,7 +304,8 @@ export function createToolRegistry(): Tool[] {
         if (args.background) return runCommandBackground(args.command, args.cwd)
         // context.abortSignal 就是本轮运行的 Stop 信号（run_command 自己带超时，
         // 执行器不再包一层 deadline）——传下去，停止时才能杀掉进程树。
-        return runCommand(args.command, args.cwd, args.timeoutMs, context?.abortSignal)
+        // toolCallId 让 UI 能把「结束」按钮对到这条命令（shellRuns 登记表）。
+        return runCommand(args.command, args.cwd, args.timeoutMs, context?.abortSignal, context?.toolCallId)
       },
       requiresApproval: true,
     },

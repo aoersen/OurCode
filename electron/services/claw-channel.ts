@@ -237,6 +237,9 @@ export class ClawChannelHost extends EventEmitter {
   }
 
   startLogin(): boolean {
+    // 新一轮登录开始：上一次失败的原因不再代表当前状态，清掉以免卡片一边
+    // 显示「登录中」一边挂着旧的「连接失败」。
+    this.lastError = undefined
     return this.send({ cmd: 'startLogin' })
   }
 
@@ -245,6 +248,9 @@ export class ClawChannelHost extends EventEmitter {
   }
 
   logout(): boolean {
+    // 用户主动取消/退出：上一条错误不再具有意义，否则下次刷新状态时会
+    // 把「连接失败」重新挂回卡片。
+    this.lastError = undefined
     return this.send({ cmd: 'logout' })
   }
 
@@ -277,6 +283,8 @@ export class ClawChannelHost extends EventEmitter {
 
   /** 优雅停止：先发 shutdown 让网关收尾（回调服务器关闭、长轮询中止），超时强杀。 */
   async stop(): Promise<void> {
+    // 停用后错误不再可操作，别让它跟着下一次启用/刷新回来。
+    this.lastError = undefined
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null

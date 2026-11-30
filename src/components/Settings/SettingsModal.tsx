@@ -1,40 +1,29 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect } from 'react'
 
 import { useUIStore } from '@/stores/uiStore'
-import { useConfigStore, isConfigGroupEnabled, getLastModelForGroup, ConnectionStep, ConnectionTestResult } from '@/stores/configStore'
+import { useConfigStore } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
-import { useChatStore, sessionMessageCount } from '@/stores/chatStore'
+import { useChatStore } from '@/stores/chatStore'
 import { useShortcutStore, ShortcutPreset } from '@/stores/shortcutStore'
 import { useUpdateStore } from '@/stores/updateStore'
-import { ApiConfigGroup, ModelInfo, CustomModel, UserPreferences } from '@/types'
-import {
-  resolveFormat, FORMAT_META, PROVIDER_REGISTRY, getProviderMeta,
-  EndpointFormat,
-} from '@/services/llm/endpoints'
-import { toFullConfigGroup } from '@/services/llm/configDraft'
+import { UserPreferences } from '@/types'
 import { resolveWebToolsConfig } from '@/services/web/config'
-import { listCatalogProviders, getCatalogProvider, getCatalogModel, MODEL_CATALOG_META, type CatalogWireFormat } from '@shared/modelCatalog'
-import ModelConfigDialog from './ModelConfigDialog'
-import ClawSettingsSection from './ClawSettingsSection'
+import { askText } from '@/components/Common/PromptDialog'
+import ApiConfigTab from './ApiConfigTab'
+import ClawChannelTab from './ClawChannelTab'
 import AgentTasksPanel from '../Sidebar/AgentTasksPanel'
 import UsagePanel from '../Sidebar/UsagePanel'
 import SkillPanel from '../Skills/SkillPanel'
 import McpPanel from '../Mcp/McpPanel'
-import ClawPanel from '../Claw/ClawPanel'
-import { askText } from '@/components/Common/PromptDialog'
 import PluginSection from '../Plugin/PluginSection'
 import NoLimitsSettingsSection from './NoLimitsSettingsSection'
 import ComputerUseSection from './ComputerUseSection'
 import BrowserSection from './BrowserSection'
 import SettingsLayout, { type SettingsNavGroup, type SettingsTabKey } from './SettingsLayout'
 import {
-  T_BODY,
-  T_LABEL,
   T_META,
   SettingsBadge,
   SettingsButton,
-  SettingsEmpty,
-  SettingsGroupLabel,
   SettingsInput,
   SettingsQueryContext,
   SettingsSection,
@@ -49,10 +38,6 @@ import {
 // Accent color presets
 const THEME_COLOR_PRESETS = ['#2563eb', '#7c5cbf', '#059669', '#e11d48', '#f59e0b', '#0891b2']
 
-const CONFIG_COLORS = [
-  '#6C9EFF', '#B77CFF', '#4ADE80', '#FB923C', '#F87171', '#FACC15', '#2DD4BF', '#F472B6',
-]
-
 /** 白名单文本框 → 条目数组：按行拆分、去空行与注释、大小写去重。 */
 function parseHostList(text: string): string[] {
   const seen = new Set<string>()
@@ -66,45 +51,6 @@ function parseHostList(text: string): string[] {
     out.push(entry)
   }
   return out
-}
-
-/** Only these wire formats are offered as explicit overrides. */
-const FORMAT_ORDER: EndpointFormat[] = ['openai', 'responses', 'anthropic']
-
-/** Catalog provider ids that map onto the app's built-in provider values. */
-const CATALOG_BUILTIN_PROVIDER: Record<string, ApiConfigGroup['provider']> = {
-  openai: 'openai',
-  anthropic: 'anthropic',
-  google: 'gemini',
-  deepseek: 'deepseek',
-  groq: 'groq',
-  ollama: 'ollama',
-  azure: 'azure',
-}
-
-/** Catalog wire format → explicit apiFormat for custom (non-built-in) vendors. */
-const CATALOG_FORMAT: Record<CatalogWireFormat, NonNullable<ApiConfigGroup['apiFormat']>> = {
-  openai: 'openai',
-  anthropic: 'anthropic',
-  gemini: 'gemini',
-  ollama: 'ollama',
-  azure: 'azure',
-  unsupported: 'openai',
-}
-
-function formatTokenCount(value?: number): string {
-  if (!value || value <= 0) return '—'
-  if (value >= 1_048_576) return `${(value / 1_048_576).toFixed(1).replace(/\.0$/, '')}M`
-  if (value >= 1000) return `${Math.round(value / 1000)}K`
-  return String(value)
-}
-
-const MODALITY_LABELS: Record<string, string> = {
-  text: '文本',
-  image: '图片',
-  audio: '音频',
-  video: '视频',
-  pdf: 'PDF',
 }
 
 /** Icon size used in the navigation rail. */
@@ -203,14 +149,9 @@ const NAV_GROUPS: SettingsNavGroup[] = [
 ]
 
 export default function SettingsModal() {
-  const {
-    configGroups, activeConfigGroupId, models,
-    loadConfigGroups, createConfigGroup, updateConfigGroup, setConfigGroupEnabled,
-    deleteConfigGroup, fetchModelsForGroup, testConnectionGroup,
-    upsertCustomModel, removeCustomModel, customModels,
-  } = useConfigStore()
-
   const { preferences, savePreferences } = useEditorStore()
+  // 编辑器页的「压缩使用模型」下拉需要当前配置组的模型列表。
+  const models = useConfigStore((s) => s.models)
   const { isSettingsOpen, closeSettings, setTheme, setThemeColor } = useUIStore()
   const themeColor = useUIStore((s) => s.themeColor)
   const shortcutStore = useShortcutStore()
@@ -238,14 +179,6 @@ export default function SettingsModal() {
     const timer = setTimeout(() => setPendingScrollId(null), 1000)
     return () => clearTimeout(timer)
   }, [isSettingsOpen, settingsTarget])
-  const [editingGroup, setEditingGroup] = useState<Partial<ApiConfigGroup> | null>(null)
-  const [isCreating, setIsCreating] = useState(false)
-
-  // Connection test state (per editor session)
-  const [testing, setTesting] = useState(false)
-  const [testError, setTestError] = useState<string | null>(null)
-  const [testSteps, setTestSteps] = useState<ConnectionStep[]>([])
-  const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null)
   const [webTest, setWebTest] = useState<{ state: 'idle' | 'running' | 'ok' | 'error'; message: string }>({
     state: 'idle',
     message: '',
@@ -269,31 +202,12 @@ export default function SettingsModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSettingsOpen])
 
-  // Model management state (per editor session)
-  const [editorModels, setEditorModels] = useState<ModelInfo[]>([])
-  const [fetchingModels, setFetchingModels] = useState(false)
-  const [modelFetchError, setModelFetchError] = useState<string | null>(null)
-  const [newModelName, setNewModelName] = useState('')
-  // Model config editor: null = closed. `initial` edits an existing custom
-  // config; otherwise saving creates an override for `seedModelId`.
-  const [modelEditor, setModelEditor] = useState<{ initial?: CustomModel | null; seedModelId?: string } | null>(null)
-  // Selected vendor preset in the editor ('' = manual / keep current).
-  const [presetId, setPresetId] = useState('')
-
-  const [showEditKey, setShowEditKey] = useState(false)
-  const [headersText, setHeadersText] = useState('')
   const [lspServersText, setLspServersText] = useState(
     Object.entries(preferences.lspServers ?? {})
       .map(([lang, cmd]) => `${lang}: ${cmd}`)
       .join('\n'),
   )
-
-  // 243 catalog providers, but only those with a usable endpoint can prefill a
-  // config (Bedrock/Vertex need proprietary auth and are excluded).
-  const providerPresets = useMemo(
-    () => listCatalogProviders().filter((p) => p.api && p.format !== 'unsupported'),
-    [],
-  )
+  const lspServerCount = Object.keys(preferences.lspServers ?? {}).length
 
   // 软件更新：检查按钮状态 + 自定义更新源草稿
   const appVersion = useUpdateStore((s) => s.appVersion)
@@ -303,18 +217,13 @@ export default function SettingsModal() {
 
   useEffect(() => {
     if (isSettingsOpen) {
-      loadConfigGroups()
       useShortcutStore.getState().loadShortcuts()
-      setEditingGroup(null)
-      setIsCreating(false)
-      // 带定位目标时（Claw 面板的「去设置」）落到目标 tab，否则回到默认的 API 配置
+      // 带定位目标时（渠道面板的「去设置」）落到目标 tab，否则回到默认的 API 配置
       setActiveTab(settingsTarget?.tab ?? 'api')
       setQuery('')
-      setShowEditKey(false)
-      resetEditorState()
       setUpdateFeedUrl(useEditorStore.getState().preferences.updateFeedUrl ?? '')
     }
-  }, [isSettingsOpen, loadConfigGroups, settingsTarget])
+  }, [isSettingsOpen, settingsTarget])
 
   const handleSaveFeedUrl = async () => {
     const url = updateFeedUrl.trim()
@@ -355,733 +264,6 @@ export default function SettingsModal() {
 
   if (!isSettingsOpen) return null
 
-  /** Reset all transient editor state (test results, fetched models, ...). */
-  function resetEditorState() {
-    setTesting(false)
-    setTestError(null)
-    setTestSteps([])
-    setTestResult(null)
-    setEditorModels([])
-    setFetchingModels(false)
-    setModelFetchError(null)
-    setNewModelName('')
-    setPresetId('')
-    setModelEditor(null)
-    setHeadersText('')
-  }
-
-  /** Open the editor for a brand-new config of the given provider. */
-  function startNewForProvider(provider: string) {
-    const meta = getProviderMeta(provider)
-    resetEditorState()
-    setIsCreating(true)
-    setEditingGroup({
-      name: `${meta?.label || provider} 配置`,
-      baseUrl: meta?.defaultBaseUrl || '',
-      apiKey: '',
-      systemPrompt: '',
-      defaultModel: '',
-      provider: provider as ApiConfigGroup['provider'],
-      apiFormat: 'auto',
-      customHeaders: {},
-      color: meta?.color || '#6C9EFF',
-    })
-  }
-
-  /** Open the editor for an existing saved config. */
-  function openSavedGroup(group: ApiConfigGroup) {
-    resetEditorState()
-    setIsCreating(false)
-    setEditingGroup({ ...group })
-    setHeadersText(Object.entries(group.customHeaders || {}).map(([k, v]) => `${k}: ${v}`).join('\n'))
-    // Seed models: reuse the store's fetched list when editing the active group,
-    // otherwise just the custom models the user added for this provider.
-    if (group.id === activeConfigGroupId && models.length > 0) {
-      setEditorModels(models)
-    } else {
-      setEditorModels(customModels.filter((c) => c.provider === group.provider).map((c) => ({
-        id: c.id,
-        name: c.name,
-        isFree: false,
-        isFavorite: false,
-        contextWindow: c.contextWindow,
-        vision: c.vision,
-        functionCall: c.functionCall,
-      })))
-    }
-  }
-
-  /** Build a full ApiConfigGroup from the editor draft (for testing / model fetch).
-   *  Single source of truth lives in services/llm/configDraft so no field (notably
-   *  skipTlsVerify) can be dropped on the way to the request path. */
-  const toFullGroup = toFullConfigGroup
-
-  const handleSaveGroup = async () => {
-    if (!editingGroup) return
-    if (!(editingGroup.name || '').trim()) { setTestError('请填写配置名称'); return }
-    if (!(editingGroup.baseUrl || '').trim()) { setTestError('请填写 API 基础 URL'); return }
-    const nameExists = configGroups.some((g) => g.name === editingGroup.name && g.id !== editingGroup.id)
-    if (nameExists) { setTestError('配置名称已存在'); return }
-    const previous = !isCreating && editingGroup.id
-      ? configGroups.find((g) => g.id === editingGroup.id)
-      : undefined
-    const previousDefault = (previous?.defaultModel || '').trim()
-    const previousLast = previous ? getLastModelForGroup(previous.id) : ''
-    const nextDefault = (editingGroup.defaultModel || '').trim()
-    if (isCreating) { await createConfigGroup(editingGroup) }
-    else if (editingGroup.id) { await updateConfigGroup(editingGroup.id, editingGroup) }
-
-    // Unused conversations were seeded from the previous default (or the model
-    // remembered from an earlier pick). Editing the default must reach them,
-    // otherwise the composer chip and the first request keep the old model and
-    // the new default looks ignored. Explicit picks for an unused conversation
-    // are preserved.
-    if (previous && editingGroup.id && nextDefault && nextDefault !== previousDefault) {
-      const chat = useChatStore.getState()
-      for (const session of chat.sessions) {
-        if (session.configGroupId !== previous.id || sessionMessageCount(session) > 0) continue
-        const current = (session.model || '').trim()
-        if (current && current !== previousDefault && current !== previousLast) continue
-        chat.updateSessionModel(session.id, nextDefault, previous.id)
-      }
-    }
-    setEditingGroup(null)
-    setIsCreating(false)
-    resetEditorState()
-  }
-
-  /** Test the in-progress (possibly unsaved) config from the edit form. */
-  const handleTest = async () => {
-    if (!editingGroup) return
-    const baseUrl = (editingGroup.baseUrl || '').trim()
-    const apiKey = (editingGroup.apiKey || '').trim()
-    if (!baseUrl) { setTestError('请先填写 API 基础 URL'); return }
-    // Local Ollama and custom relays may not need a key.
-    const provider = editingGroup.provider || 'openai'
-    const requiresKey = provider !== 'ollama' && provider !== 'custom'
-    if (requiresKey && !apiKey) { setTestError('请先填写 API 密钥'); return }
-    setTesting(true)
-    setTestError(null)
-    setTestResult(null)
-    setTestSteps([])
-    try {
-      const group = toFullGroup(editingGroup)
-      const result = await testConnectionGroup(group, (step) => {
-        setTestSteps((prev) => [...prev, step])
-      })
-      setTestResult(result)
-    } catch (error: any) {
-      setTestError(error?.message || '测试连接失败，请稍后重试')
-    } finally {
-      setTesting(false)
-    }
-  }
-
-  const handleDeleteGroup = async () => {
-    if (!editingGroup?.id) return
-    if (confirm('确定要删除此配置吗？')) {
-      await deleteConfigGroup(editingGroup.id)
-      setEditingGroup(null)
-      setIsCreating(false)
-      resetEditorState()
-    }
-  }
-
-  /** 列表里的总开关：立即落库，并同步编辑中的草稿，避免随后「保存配置」把开关状态写回旧值。 */
-  const handleToggleGroupEnabled = async (group: ApiConfigGroup, next: boolean) => {
-    await setConfigGroupEnabled(group.id, next)
-    setEditingGroup((prev) => (prev && prev.id === group.id ? { ...prev, enabled: next } : prev))
-  }
-
-  const handleFetchModels = async () => {
-    if (!editingGroup) return
-    const baseUrl = (editingGroup.baseUrl || '').trim()
-    if (!baseUrl) { setModelFetchError('请先填写 API 基础 URL'); return }
-    setFetchingModels(true)
-    setModelFetchError(null)
-    try {
-      const list = await fetchModelsForGroup(toFullGroup(editingGroup))
-      setEditorModels(list)
-      if (list.length === 0) setModelFetchError('接口未返回任何模型，可手动添加')
-    } catch (error: any) {
-      setModelFetchError(error?.message || '获取模型列表失败')
-    } finally {
-      setFetchingModels(false)
-    }
-  }
-
-  const handleAddModel = () => {
-    if (!editingGroup) return
-    // Open the config editor (prefilled with the typed id) instead of saving
-    // immediately — the editor is where context/output/modalities are set.
-    setModelEditor({ seedModelId: newModelName.trim() || undefined })
-  }
-
-  const handleSaveModelConfig = (model: CustomModel, originalId?: string) => {
-    if (originalId && originalId !== model.id) removeCustomModel(originalId)
-    upsertCustomModel(model)
-    setEditorModels((prev) => {
-      const withoutOld = originalId ? prev.filter((m) => m.id !== originalId) : prev
-      const entry: ModelInfo = {
-        id: model.id,
-        name: model.name,
-        isFree: false,
-        isFavorite: false,
-        contextWindow: model.contextWindow,
-        maxOutputTokens: model.maxOutputTokens,
-        inputModalities: model.inputModalities,
-        outputModalities: model.outputModalities,
-        capabilities: model.capabilities,
-        reasoningLevels: model.reasoningLevels,
-        vision: model.vision,
-        functionCall: model.functionCall,
-      }
-      const idx = withoutOld.findIndex((m) => m.id === model.id)
-      return idx >= 0
-        ? withoutOld.map((m, i) => (i === idx ? { ...m, ...entry } : m))
-        : [...withoutOld, entry]
-    })
-    if (editingGroup && (!editingGroup.defaultModel || editingGroup.defaultModel === originalId)) {
-      setEditingGroup({ ...editingGroup, defaultModel: model.id })
-    }
-    setModelEditor(null)
-    setNewModelName('')
-  }
-
-  const handleRemoveModel = (id: string) => {
-    if (customModels.some((c) => c.id === id)) removeCustomModel(id)
-    setEditorModels((prev) => prev.filter((m) => m.id !== id))
-  }
-
-  /** Fill the provider/base URL from the generated vendor catalog preset. */
-  const applyProviderPreset = (catalogId: string) => {
-    setPresetId(catalogId)
-    if (!editingGroup || !catalogId) return
-    const preset = getCatalogProvider(catalogId)
-    if (!preset || !preset.api) return
-    const builtin = CATALOG_BUILTIN_PROVIDER[preset.id]
-    // Keep a user-typed name; replace the auto-generated "<provider> 配置".
-    const autoName = `${getProviderMeta(editingGroup.provider || '')?.label || ''} 配置`
-    const keepName = !isCreating
-      || (editingGroup.name?.trim() && editingGroup.name !== autoName && editingGroup.name !== '自定义 配置')
-    setEditingGroup({
-      ...editingGroup,
-      name: keepName ? editingGroup.name : `${preset.name} 配置`,
-      provider: builtin || 'custom',
-      apiFormat: builtin ? 'auto' : CATALOG_FORMAT[preset.format],
-      baseUrl: preset.api,
-      defaultModel: editingGroup.defaultModel || preset.suggestedModels[0] || '',
-    })
-  }
-
-  const handleImport = async () => {
-    const { importConfigGroups } = useConfigStore.getState()
-    const input = document.createElement('input'); input.type = 'file'; input.accept = '.json'
-    input.onchange = async (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0]
-      if (!file) return
-      const text = await file.text()
-      const password = await askText({ title: '输入导入密码（无密码请留空）', allowEmpty: true })
-      await importConfigGroups(text, password || undefined)
-      loadConfigGroups()
-    }
-    input.click()
-  }
-
-  const handleExport = async () => {
-    const { exportConfigGroups } = useConfigStore.getState()
-    const password = await askText({ title: '设置导出密码（无密码请留空）', allowEmpty: true })
-    const data = await exportConfigGroups(password || undefined)
-    const blob = new Blob([data], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a'); a.href = url; a.download = `ourcode-configs-${Date.now()}.json`; a.click()
-    URL.revokeObjectURL(url)
-  }
-
-  const fmt = resolveFormat(editingGroup?.provider || 'custom', editingGroup?.apiFormat)
-  const providerMeta = getProviderMeta(editingGroup?.provider || '')
-  const nativeFormat = providerMeta?.nativeFormat || 'openai'
-  // Spec of the current default model, shown as a reference under the list.
-  // Falls back to the catalog when the list has not been fetched yet.
-  const defaultModelInfo = editorModels.find((m) => m.id === editingGroup?.defaultModel)
-    ?? (editingGroup?.defaultModel ? getCatalogModel(editingGroup.defaultModel) : undefined)
-  const formatOverrideWarning = !!editingGroup?.apiFormat
-    && editingGroup.apiFormat !== 'auto'
-    && editingGroup.apiFormat !== nativeFormat
-  // Number of valid "Header: Value" lines currently in the custom-headers editor.
-  const parsedHeaderCount = headersText.split('\n').reduce((n, line) => {
-    const idx = line.indexOf(':')
-    return idx > 0 && line.slice(idx + 1).trim() ? n + 1 : n
-  }, 0)
-  // Valid "language: command" lines in the LSP editor.
-  const lspServerCount = Object.keys(preferences.lspServers ?? {}).length
-
-  // ───────────── RENDER ─────────────
-
-  const applyHeaders = (raw: string) => {
-    const map: Record<string, string> = {}
-    for (const line of raw.split('\n')) {
-      const idx = line.indexOf(':')
-      if (idx > 0 && line.slice(idx + 1).trim()) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
-    }
-    if (editingGroup) setEditingGroup({ ...editingGroup, customHeaders: map })
-  }
-
-  const apiTab = (
-    <div className="grid grid-cols-[252px_minmax(0,1fr)] items-start gap-5">
-      {/* ── Left rail: saved configs + provider picker ── */}
-      <aside className="sticky top-0 flex flex-col gap-4">
-        <SettingsButton variant="primary" className="w-full" onClick={() => startNewForProvider('openai')}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-            <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          新建配置
-        </SettingsButton>
-
-        <div className="flex flex-col gap-1">
-          <SettingsGroupLabel>已保存配置（{configGroups.length}）</SettingsGroupLabel>
-          {configGroups.length === 0 ? (
-            <p className={`${T_META} px-1 py-1`}>还没有配置，从下方选择一个提供商开始创建。</p>
-          ) : (
-            <>
-              <p className={`${T_META} px-1 pb-0.5`}>开关可停用配置；停用后不会出现在模型选择中。</p>
-              {configGroups.map((group) => {
-                const active = group.id === activeConfigGroupId
-                const selected = !isCreating && editingGroup?.id === group.id
-                const enabled = isConfigGroupEnabled(group)
-                return (
-                  <div
-                    key={group.id}
-                    className={`flex items-center gap-1 rounded-lg border pr-1.5 transition-colors ${
-                      selected
-                        ? 'border-accent-40 bg-accent-10'
-                        : 'border-transparent hover:border-nova-border hover:bg-nova-hover'
-                    } ${enabled ? '' : 'opacity-60'}`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => openSavedGroup(group)}
-                      className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left"
-                    >
-                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: group.color || '#6C9EFF' }} />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate text-[13px] leading-[18px] font-medium text-nova-text-primary">{group.name}</span>
-                        <span className={`${T_META} truncate font-mono`}>{group.baseUrl}</span>
-                      </span>
-                      {active && <SettingsBadge tone="accent">使用中</SettingsBadge>}
-                      {!enabled && <SettingsBadge>已停用</SettingsBadge>}
-                    </button>
-                    <SettingsSwitch
-                      label={`${enabled ? '停用' : '启用'}配置 ${group.name}`}
-                      title={
-                        enabled
-                          ? '停用后该配置不会出现在模型/提供商选择中，也不会被自动选中（已开始的会话不受影响）'
-                          : '启用后可在模型/提供商选择中使用该配置'
-                      }
-                      checked={enabled}
-                      onChange={(next) => { void handleToggleGroupEnabled(group, next) }}
-                    />
-                  </div>
-                )
-              })}
-            </>
-          )}
-        </div>
-
-        <div className="flex flex-col gap-1">
-          <SettingsGroupLabel>选择提供商</SettingsGroupLabel>
-          {PROVIDER_REGISTRY.map((p) => {
-            const selected = isCreating && editingGroup?.provider === p.value
-            return (
-              <button
-                key={p.value}
-                type="button"
-                onClick={() => startNewForProvider(p.value)}
-                className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
-                  selected
-                    ? 'border-accent-40 bg-accent-10'
-                    : 'border-transparent hover:border-nova-border hover:bg-nova-hover'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[12px] leading-[18px] font-semibold"
-                  style={{ background: `${p.color}24`, color: p.color }}
-                >
-                  {p.icon}
-                </span>
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-[13px] leading-[18px] font-medium text-nova-text-primary">{p.label}</span>
-                  <span className={`${T_META} truncate`}>{p.description}</span>
-                </span>
-              </button>
-            )
-          })}
-        </div>
-
-        <div className="flex gap-2">
-          <SettingsButton className="flex-1" onClick={handleImport}>导入</SettingsButton>
-          <SettingsButton className="flex-1" onClick={handleExport}>导出</SettingsButton>
-        </div>
-      </aside>
-
-      {/* ── Right: editor ── */}
-      <div className="flex min-w-0 flex-col gap-4">
-        {editingGroup ? (
-          <>
-            {/* Provider banner */}
-            <div className="flex items-center gap-3 rounded-xl border border-nova-border bg-nova-card px-4 py-3">
-              {providerMeta && (
-                <span
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[13px] leading-[18px] font-semibold"
-                  style={{ background: `${providerMeta.color}1f`, color: providerMeta.color }}
-                >
-                  {providerMeta.icon}
-                </span>
-              )}
-              <div className="flex min-w-0 flex-1 flex-col">
-                <span className={T_LABEL}>{providerMeta?.label || editingGroup.provider}</span>
-                <span className={`${T_META} truncate`}>{providerMeta?.description}</span>
-              </div>
-              <SettingsBadge>请求格式：{FORMAT_META[fmt]?.label || fmt}</SettingsBadge>
-            </div>
-
-            <SettingsSection title="基础信息" description="配置名称用于在侧栏区分不同的接入点。">
-              <SettingRow
-                label="配置名称"
-                desc="必填，同名配置会被拒绝保存"
-                right={
-                  <SettingsInput
-                    label="配置名称"
-                    value={editingGroup.name || ''}
-                    onChange={(e) => setEditingGroup({ ...editingGroup, name: e.target.value })}
-                    className="w-[220px]"
-                    placeholder="例如：主力模型"
-                  />
-                }
-              />
-              <SettingRow
-                label="默认模型"
-                desc="新建会话默认使用的模型，可从已获取的列表中选"
-                right={
-                  <>
-                    <SettingsInput
-                      label="默认模型"
-                      list="settings-model-options"
-                      value={editingGroup.defaultModel || ''}
-                      onChange={(e) => setEditingGroup({ ...editingGroup, defaultModel: e.target.value })}
-                      placeholder="可输入或从列表选择"
-                      className="w-[220px] font-mono"
-                    />
-                    <datalist id="settings-model-options">
-                      {editorModels.map((m) => <option key={m.id} value={m.id} />)}
-                    </datalist>
-                  </>
-                }
-              />
-              <SettingRow
-                label="厂商预设"
-                desc={`已收录 ${providerPresets.length} 个接入点，可直接套用官方地址`}
-                stacked
-                right={
-                  <SettingsSelect
-                    label="厂商预设"
-                    value={presetId}
-                    onChange={(e) => applyProviderPreset(e.target.value)}
-                    className="w-full"
-                  >
-                    <option value="">手动填写 / 保持当前接入点</option>
-                    {providerPresets.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name} — {p.api}</option>
-                    ))}
-                  </SettingsSelect>
-                }
-              />
-              <SettingRow
-                label="API 基础 URL"
-                desc="必填，通常以 /v1 结尾"
-                stacked
-                right={
-                  <SettingsInput
-                    label="API 基础 URL"
-                    value={editingGroup.baseUrl || ''}
-                    onChange={(e) => setEditingGroup({ ...editingGroup, baseUrl: e.target.value })}
-                    placeholder={providerMeta?.defaultBaseUrl || 'https://api.example.com/v1'}
-                    className="w-full font-mono"
-                  />
-                }
-              />
-              <SettingRow
-                label="跳过证书校验"
-                desc="仅用于内网自签名证书，生产环境请保持关闭"
-                right={
-                  <SettingsSwitch
-                    label="跳过证书校验"
-                    checked={!!editingGroup.skipTlsVerify}
-                    onChange={(next) => setEditingGroup({ ...editingGroup, skipTlsVerify: next })}
-                  />
-                }
-              />
-            </SettingsSection>
-
-            <SettingsSection title="请求格式" description="跟随提供商默认即可，只有自建网关才需要覆盖。">
-              <div className="grid grid-cols-4 gap-2 py-1">
-                <button
-                  type="button"
-                  onClick={() => setEditingGroup({ ...editingGroup, apiFormat: 'auto' })}
-                  aria-pressed={(editingGroup.apiFormat || 'auto') === 'auto'}
-                  className={`flex flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                    (editingGroup.apiFormat || 'auto') === 'auto'
-                      ? 'border-accent-50 bg-accent-10'
-                      : 'border-nova-border bg-nova-card hover:border-accent-30'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5 text-[13px] leading-[18px] font-medium text-nova-text-primary">
-                    跟随默认
-                    <SettingsBadge tone="accent">推荐</SettingsBadge>
-                  </span>
-                  <span className={T_META}>{FORMAT_META[nativeFormat].label} · {FORMAT_META[nativeFormat].desc}</span>
-                </button>
-                {FORMAT_ORDER.map((f) => {
-                  const isNative = f === nativeFormat
-                  const selected = editingGroup.apiFormat === f
-                  return (
-                    <button
-                      key={f}
-                      type="button"
-                      onClick={() => setEditingGroup({ ...editingGroup, apiFormat: f })}
-                      aria-pressed={selected}
-                      className={`flex flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                        selected
-                          ? 'border-accent-50 bg-accent-10'
-                          : 'border-nova-border bg-nova-card hover:border-accent-30'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 text-[13px] leading-[18px] font-medium text-nova-text-primary">
-                        {FORMAT_META[f].label}
-                        {isNative && <SettingsBadge tone="success">推荐</SettingsBadge>}
-                      </span>
-                      <span className={T_META}>{FORMAT_META[f].desc}</span>
-                    </button>
-                  )
-                })}
-              </div>
-              {formatOverrideWarning && (
-                <p className="mt-2 rounded-lg border border-warning-30 bg-warning-5 px-2.5 py-1.5 text-[12px] leading-[18px] text-warning">
-                  该格式与提供商默认（{FORMAT_META[nativeFormat].label}）不同，请确认网关确实支持。
-                </p>
-              )}
-            </SettingsSection>
-
-            <SettingsSection title="认证与标识" description="密钥只保存在本地；也可填环境变量名在运行时读取。">
-              <SettingRow
-                label="API 密钥"
-                desc="必填（Ollama / 自建中继可留空）"
-                stacked
-                right={
-                  <div className="flex w-full items-center gap-2">
-                    <SettingsInput
-                      label="API 密钥"
-                      type={showEditKey ? 'text' : 'password'}
-                      value={editingGroup.apiKey || ''}
-                      onChange={(e) => setEditingGroup({ ...editingGroup, apiKey: e.target.value })}
-                      className="flex-1 font-mono"
-                    />
-                    <SettingsButton
-                      onClick={() => setShowEditKey(!showEditKey)}
-                      aria-label={showEditKey ? '隐藏密钥' : '显示密钥'}
-                      title={showEditKey ? '隐藏密钥' : '显示密钥'}
-                    >
-                      {showEditKey ? '隐藏' : '显示'}
-                    </SettingsButton>
-                  </div>
-                }
-              />
-              <SettingRow
-                label="标识颜色"
-                desc="用于在列表和侧栏区分该配置"
-                right={
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {CONFIG_COLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        aria-label={`使用颜色 ${c}`}
-                        onClick={() => setEditingGroup({ ...editingGroup, color: c })}
-                        className={`h-5 w-5 rounded-full border-2 transition-transform hover:scale-110 ${
-                          editingGroup.color === c ? 'border-white shadow-[0_0_0_2px_var(--accent)]' : 'border-transparent'
-                        }`}
-                        style={{ background: c }}
-                      />
-                    ))}
-                  </div>
-                }
-              />
-              <SettingRow
-                label="自定义请求头"
-                desc={parsedHeaderCount > 0 ? `已填写 ${parsedHeaderCount} 条，格式 Header: Value` : '每行一条，格式 Header: Value'}
-                stacked
-                right={
-                  <SettingsTextarea
-                    label="自定义请求头"
-                    value={headersText}
-                    onChange={(e) => setHeadersText(e.target.value)}
-                    onBlur={() => applyHeaders(headersText)}
-                    placeholder={'Authorization: Bearer sk-xxx\nX-API-Key: xxx'}
-                    className="min-h-[72px]"
-                  />
-                }
-              />
-            </SettingsSection>
-
-            <SettingsSection
-              title="模型"
-              description={`模型目录收录 ${MODEL_CATALOG_META.modelCount} 个模型 · 更新于 ${MODEL_CATALOG_META.generatedAt}`}
-              actions={
-                <SettingsButton onClick={handleFetchModels} disabled={fetchingModels || testing}>
-                  {fetchingModels ? '获取中…' : '获取模型列表'}
-                </SettingsButton>
-              }
-            >
-              <div className="flex flex-col gap-2 py-1">
-                {modelFetchError && (
-                  <p className="rounded-lg border border-error-20 bg-error-10 px-2.5 py-1.5 text-[12px] leading-[18px] text-error">{modelFetchError}</p>
-                )}
-                {editorModels.length > 0 ? (
-                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
-                    {editorModels.map((m) => {
-                      const isDefault = m.id === editingGroup.defaultModel
-                      const isCustom = customModels.some((c) => c.id === m.id)
-                      const customEntry = customModels.find((c) => c.id === m.id)
-                      const specTitle = [
-                        m.contextWindow ? `上下文 ${formatTokenCount(m.contextWindow)}` : '',
-                        m.maxOutputTokens ? `输出 ${formatTokenCount(m.maxOutputTokens)}` : '',
-                        m.inputModalities?.length ? `输入 ${m.inputModalities.map((x) => MODALITY_LABELS[x] ?? x).join('/')}` : '',
-                      ].filter(Boolean).join(' · ')
-                      return (
-                        <span
-                          key={m.id}
-                          className={`group inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[12px] leading-[18px] transition-colors ${
-                            isDefault
-                              ? 'border-accent-50 bg-accent-10 text-accent-text'
-                              : 'border-nova-border bg-nova-card text-nova-text-secondary hover:border-accent-50'
-                          }`}
-                          title={[isDefault ? '当前默认模型' : '点击设为默认模型', specTitle].filter(Boolean).join(' · ')}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setEditingGroup({ ...editingGroup, defaultModel: m.id })}
-                            className="cursor-pointer"
-                          >
-                            {m.id}
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`编辑模型 ${m.id}`}
-                            title="编辑模型配置"
-                            onClick={() => setModelEditor({ initial: customEntry || null, seedModelId: m.id })}
-                            className="text-nova-text-muted opacity-0 transition-opacity hover:text-accent-text focus-visible:opacity-100 group-hover:opacity-100"
-                          >
-                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                              <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-                            </svg>
-                          </button>
-                          {isCustom && (
-                            <button
-                              type="button"
-                              aria-label={`移除模型 ${m.id}`}
-                              title="移除自定义模型"
-                              onClick={() => handleRemoveModel(m.id)}
-                              className="text-nova-text-muted transition-colors hover:text-error"
-                            >
-                              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                                <path d="M18 6 6 18" /><path d="m6 6 12 12" />
-                              </svg>
-                            </button>
-                          )}
-                        </span>
-                      )
-                    })}
-                  </div>
-                ) : (
-                  !fetchingModels && (
-                    <p className="rounded-lg border border-dashed border-nova-border px-2.5 py-2 text-[12px] leading-[18px] text-nova-text-muted">
-                      暂无模型：点「获取模型列表」拉取，或在下方手动添加。
-                    </p>
-                  )
-                )}
-
-                {defaultModelInfo && (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-[18px] text-nova-text-muted">
-                    <span className="font-medium text-nova-text-secondary">默认模型规格</span>
-                    <span>上下文 {formatTokenCount(defaultModelInfo.contextWindow)}</span>
-                    <span>输出 {formatTokenCount(defaultModelInfo.maxOutputTokens)}</span>
-                    {defaultModelInfo.inputModalities?.length ? (
-                      <span>输入 {defaultModelInfo.inputModalities.map((m) => MODALITY_LABELS[m] ?? m).join('/')}</span>
-                    ) : null}
-                    {defaultModelInfo.capabilities?.includes('tool_call') ? <span>工具调用</span> : null}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const custom = customModels.find((c) => c.id === defaultModelInfo.id)
-                        setModelEditor({ initial: custom || null, seedModelId: defaultModelInfo.id })
-                      }}
-                      className="text-accent-text hover:underline"
-                    >
-                      调整
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex items-center gap-2">
-                  <SettingsInput
-                    label="手动添加模型"
-                    value={newModelName}
-                    onChange={(e) => setNewModelName(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') handleAddModel() }}
-                    placeholder="手动添加模型名，如 deepseek-reasoner"
-                    className="flex-1 font-mono"
-                  />
-                  <SettingsButton onClick={handleAddModel}>添加</SettingsButton>
-                </div>
-              </div>
-            </SettingsSection>
-
-            {/* Connection test */}
-            {(testing || testSteps.length > 0 || testError) && (
-              <section className="flex flex-col gap-2 rounded-xl border border-nova-border bg-nova-card px-5 py-4">
-                <h3 className="text-[14px] leading-[20px] font-semibold text-nova-text-primary">连接测试</h3>
-                {testError && !testing && (
-                  <p className="rounded-lg border border-error-20 bg-error-10 px-2.5 py-1.5 text-[12px] leading-[18px] text-error">{testError}</p>
-                )}
-                {testing && <p className={T_BODY}>正在测试连接…</p>}
-                {testSteps.length > 0 && <TestResultPanel steps={testSteps} success={testResult?.success} />}
-              </section>
-            )}
-
-            {/* Actions */}
-            <div className="flex items-center justify-between gap-2 pb-1">
-              <div>
-                {!isCreating && editingGroup.id && (
-                  <SettingsButton variant="danger" onClick={handleDeleteGroup}>删除此配置</SettingsButton>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <SettingsButton onClick={() => { setEditingGroup(null); setIsCreating(false); resetEditorState() }}>取消</SettingsButton>
-                <SettingsButton onClick={handleTest} disabled={testing}>测试连接</SettingsButton>
-                <SettingsButton variant="primary" onClick={handleSaveGroup}>保存配置</SettingsButton>
-              </div>
-            </div>
-          </>
-        ) : (
-          <SettingsEmpty
-            title="选择一个接入点"
-            desc="从左侧选择一个已保存的配置进行编辑，或选择提供商新建配置。"
-          />
-        )}
-      </div>
-    </div>
-  )
 
   const appearanceTab = (
     <>
@@ -1616,7 +798,6 @@ export default function SettingsModal() {
   /** In-page index for the (long) features tab. */
   const FEATURE_SECTIONS = [
     { id: 'settings-feature-update', label: '软件更新' },
-    { id: 'settings-feature-claw', label: '渠道接入' },
     { id: 'settings-feature-entry', label: '功能入口' },
     { id: 'settings-feature-nolimits', label: '无限制模式' },
     { id: 'settings-feature-browser', label: '内置浏览器' },
@@ -1689,10 +870,17 @@ export default function SettingsModal() {
         />
       </SettingsSection>
 
-      {/* 微信通道（官方 ilink 协议，网关子进程 + 桥接层） */}
-      <div id="settings-feature-claw"><ClawSettingsSection /></div>
-
-      <SettingsSection id="settings-feature-entry" title="功能入口" description="进入独立的记忆管理面板（技能管理在「工具 → 技能」）。">
+      {/* 渠道接入已升级为独立「渠道接入」标签页（登录、凭据、接入控制一屏完成） */}
+      <SettingsSection
+        id="settings-feature-entry"
+        title="功能入口"
+        description="渠道登录与记忆管理已拆到更合适的位置，这里只保留快捷入口。"
+      >
+        <SettingRow
+          label="渠道接入"
+          desc="微信 / 企业微信 / QQ / 飞书 / Telegram 的登录与凭据"
+          right={<SettingsButton onClick={() => setActiveTab('claw')}>管理渠道</SettingsButton>}
+        />
         <SettingRow
           label="记忆管理"
           desc="查看、搜索和删除长期记忆"
@@ -1757,7 +945,7 @@ export default function SettingsModal() {
           </div>
         }
       >
-        {activeTab === 'api' && apiTab}
+        {activeTab === 'api' && <ApiConfigTab />}
         {activeTab === 'appearance' && appearanceTab}
         {activeTab === 'editor' && editorTab}
         {activeTab === 'shortcuts' && shortcutsTab}
@@ -1783,48 +971,8 @@ export default function SettingsModal() {
             <McpPanel embedded />
           </div>
         )}
-        {activeTab === 'claw' && (
-          <div className="mx-auto flex h-full w-full max-w-[860px] min-h-0 flex-col px-4 pb-4">
-            <ClawPanel embedded />
-          </div>
-        )}
+        {activeTab === 'claw' && <ClawChannelTab />}
       </SettingsLayout>
-
-      {/* Model config editor sits above the settings dialog (z-160). */}
-      {modelEditor && editingGroup && (
-        <ModelConfigDialog
-          provider={editingGroup.provider || 'custom'}
-          initial={modelEditor.initial}
-          seedModelId={modelEditor.seedModelId}
-          existingCustomIds={customModels.map((c) => c.id)}
-          onSave={handleSaveModelConfig}
-          onClose={() => setModelEditor(null)}
-        />
-      )}
     </SettingsQueryContext.Provider>
-  )
-}
-
-// ───────────── Small reusable components ─────────────
-
-/** Per-step connection test report. */
-function TestResultPanel({ steps, success }: { steps: ConnectionStep[]; success?: boolean }) {
-  const tone = success === undefined ? 'neutral' : success ? 'success' : 'danger'
-  const label = success === undefined ? '测试中' : success ? '连接成功' : '连接失败'
-  return (
-    <div className="flex flex-col gap-1.5 rounded-lg border border-nova-border bg-nova-input-bg p-2.5">
-      <SettingsBadge tone={tone}>{label}</SettingsBadge>
-      {steps.map((step) => (
-        <div key={step.name} className="flex flex-col gap-0.5">
-          <div className="flex items-center gap-1.5 text-[12px] leading-[18px]">
-            <span className={step.ok ? 'text-success' : 'text-error'} aria-hidden="true">{step.ok ? '✓' : '✗'}</span>
-            <span className="shrink-0 text-nova-text-primary">{step.name}</span>
-            <span className="flex-1 truncate text-nova-text-muted">{step.detail}</span>
-            {step.ms !== undefined && <span className="shrink-0 font-mono text-nova-text-muted">{step.ms}ms</span>}
-          </div>
-          {step.url && <div className="break-all pl-4 font-mono text-[12px] leading-[18px] text-nova-text-muted">{step.url}</div>}
-        </div>
-      ))}
-    </div>
   )
 }

@@ -143,6 +143,37 @@ describe('fetchModels 的加载状态', () => {
     expect(modelIds()).toEqual(['b-model'])
     expect(useConfigStore.getState().isLoadingModels).toBe(false)
   })
+
+  it('切到同一配置组不重新拉取，也不清空正在显示的列表', () => {
+    useConfigStore.setState({ modelsCache: { A: { models: ['a-model'], timestamp: Date.now() } } })
+    // Populate A's list the normal way.
+    useConfigStore.setState({ activeConfigGroupId: 'B', models: [] })
+    useConfigStore.getState().setActiveConfigGroup('A')
+    expect(modelIds()).toEqual(['a-model'])
+    const callsAfterSwitch = requests.length
+
+    // Session switches call setActiveConfigGroup for the same group every time;
+    // that must not blank the picker or hit the network.
+    useConfigStore.getState().setActiveConfigGroup('A')
+    expect(modelIds()).toEqual(['a-model'])
+    expect(requests.length).toBe(callsAfterSwitch)
+    expect(useConfigStore.getState().isLoadingModels).toBe(false)
+  })
+
+  it('切到别的提供商时先显示该组自己的缓存列表，并清掉上一组的错误', () => {
+    useConfigStore.setState({
+      activeConfigGroupId: 'A',
+      models: [{ id: 'a-model', name: 'a-model', isFree: false, isFavorite: false }],
+      modelsError: 'A 的模型列表挂了',
+      modelsCache: { B: { models: ['b-model'], timestamp: Date.now() - 2 * 60 * 60 * 1000 } },
+    })
+
+    useConfigStore.getState().setActiveConfigGroup('B')
+
+    // The picker must never show provider A's list (or A's error) under B.
+    expect(modelIds()).toEqual(['b-model'])
+    expect(useConfigStore.getState().modelsError).toBe(null)
+  })
 })
 
 describe('withCurrentModel', () => {

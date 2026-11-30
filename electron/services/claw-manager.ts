@@ -319,7 +319,10 @@ export class ClawManager extends EventEmitter {
     if (!cfg.enabled) return { ok: false, error: '渠道未启用' }
     const host = this.host(id)
     host.start()
-    return { ok: host.startLogin() }
+    // start() 拉起子进程是同步的，但网关还没就绪时 stdin 可能不可写：给出
+    // 明确原因，渲染层才能提示「稍后重试」，而不是一句笼统的失败。
+    if (!host.startLogin()) return { ok: false, error: '渠道网关尚未就绪，请稍后重试' }
+    return { ok: true }
   }
 
   submitVerifyCode(id: ClawChannelId, code: string): { ok: boolean } {

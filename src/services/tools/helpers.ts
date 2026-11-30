@@ -6,6 +6,7 @@ import { loadIgnorePatterns, isIgnoredPath } from './context'
 import { readFileWithTrust, isUntrustedError } from '@/utils/fileTrust'
 import { BINARY_FILE_RE, looksBinaryText } from './binary'
 import { getActiveToolContext } from './ToolExecutor'
+import { registerShellRun, unregisterShellRun } from './shellRuns'
 import { v4 as uuidv4 } from 'uuid'
 import { useUIStore } from '@/stores/uiStore'
 import type { ToolImageResult } from './types'
@@ -711,7 +712,13 @@ export async function deleteFileOrDir(path: string): Promise<string> {
 
 /** Run a shell command. timeoutMs 可选（默认主进程 30s）——构建/测试等长命令
  *  传更大值（如 120000），避免被默认超时中断后误判成命令失败。 */
-export async function runCommand(command: string, cwd?: string, timeoutMs?: number, signal?: AbortSignal): Promise<string> {
+export async function runCommand(
+  command: string,
+  cwd?: string,
+  timeoutMs?: number,
+  signal?: AbortSignal,
+  toolCallId?: string,
+): Promise<string> {
   const rootPath = workspaceRoot()
   const workDir = cwd || rootPath
   // 主进程是等子进程退出才回话的：只让渲染层提前结算，`npm run build` 会带着
@@ -724,6 +731,9 @@ export async function runCommand(command: string, cwd?: string, timeoutMs?: numb
     if (signal.aborted) return 'Error: [已终止] 任务已停止，这条命令没有执行；不要重试它。'
     signal.addEventListener('abort', onAbort, { once: true })
   }
+  // 登记存活命令：工具胶囊在运行期间据此提供单条命令的「结束」按钮（走
+  // shell:kill 杀掉整棵子进程树），不必中止整轮 agent。结算后立即注销。
+  if (toolCallId) registerShellRun(toolCallId, { requestId, command, startedAt: Date.now() })
   try {
     const result = await window.electronAPI.shellExec(command, workDir, { timeoutMs, requestId })
     if (result.success) {
@@ -732,6 +742,7 @@ export async function runCommand(command: string, cwd?: string, timeoutMs?: numb
     return `Error: ${result.error}${result.output ? '\n' + result.output : ''}`
   } finally {
     signal?.removeEventListener('abort', onAbort)
+    if (toolCallId) unregisterShellRun(toolCallId)
   }
 }
 

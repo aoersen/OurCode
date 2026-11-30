@@ -1313,6 +1313,13 @@ export interface ChatState {
   saveSession: (sessionId: string) => Promise<void>
   updateSessionModel: (sessionId: string, model: string, configGroupId?: string) => void
   updateSessionConfigGroup: (sessionId: string, configGroupId: string) => void
+  /**
+   * Point a conversation at another provider AND give it a model of that
+   * provider (its remembered pick, else its default). Switching the group alone
+   * left the old group's model id on the new group's key, and `runAgentLoop`
+   * then silently sent the new group's default — the pick appeared to revert.
+   */
+  switchSessionProvider: (sessionId: string, configGroupId: string) => void
   updateSessionParams: (sessionId: string, params: Partial<ModelParams>) => void
   resetStore: () => void
 }
@@ -4343,6 +4350,30 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ),
     }))
     get().saveSession(sessionId)
+  },
+
+  // Switching providers must move the model with it: an id from the previous
+  // provider sent to the new endpoint is either a 400 ("Unsupported model") or
+  // gets replaced by the new group's default in the request path — which made a
+  // freshly picked model look like it reverted. Keep the current id only when
+  // the new provider actually serves it; otherwise take this group's remembered
+  // pick, then its default.
+  switchSessionProvider: (sessionId, configGroupId) => {
+    const session = get().sessions.find((s) => s.id === sessionId)
+    if (!session || session.configGroupId === configGroupId) return
+    const cfg = useConfigStore.getState()
+    const group = cfg.configGroups.find((g) => g.id === configGroupId)
+    if (!group) return
+    const known = new Set<string>([
+      ...(cfg.modelsCache[configGroupId]?.models || []),
+      ...cfg.customModels.filter((m) => m.provider === group.provider).map((m) => m.id),
+      ...(cfg.activeConfigGroupId === configGroupId ? cfg.models.map((m) => m.id) : []),
+    ])
+    const current = (session.model || '').trim()
+    const nextModel = current && known.has(current)
+      ? current
+      : getLastModelForGroup(configGroupId) || group.defaultModel || ''
+    get().updateSessionModel(sessionId, nextModel, configGroupId)
   },
 
   updateSessionParams: (sessionId, params) => {

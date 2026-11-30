@@ -390,7 +390,24 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     // Disabled groups are not selectable; callers only ever offer enabled ones.
     if (!group || !isConfigGroupEnabled(group)) return
     localStorage.setItem(LAST_GROUP_KEY, id)
-    set({ activeConfigGroupId: id, models: [] })
+
+    const state = get()
+    // Switching conversations usually stays on the same provider. Clearing the
+    // list there wiped the picker (and re-raised that provider's /models error)
+    // in EVERY conversation, so the picker looked like it lost the choice.
+    if (state.activeConfigGroupId === id && state.models.length > 0) return
+
+    // Show the TARGET provider's own list immediately — never the previous
+    // provider's list, and never its stale error. The refresh below still runs;
+    // if it fails the cached list stays visible next to the error.
+    const cached = state.modelsCache[id]
+    const hydrated = cached ? mergeWithCustom(cached.models, group.provider) : []
+    set({
+      activeConfigGroupId: id,
+      models: hydrated,
+      modelsError: null,
+      isLoadingModels: false,
+    })
     get().fetchModels(id)
   },
 

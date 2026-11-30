@@ -159,6 +159,10 @@ export default function ChatPanel() {
   // previously the pill fell back to nothing when session.model was empty,
   // showing "选择模型" while the conversation actually ran on the default model.
   const activeModel = activeSession?.model || sessionConfigGroup?.defaultModel || ''
+  // Provider label/badge belongs to THIS conversation. The globally active
+  // group can lag behind (startup restore, provider switch elsewhere) and used
+  // to show another provider's name above a conversation that ran elsewhere.
+  const headerGroup = sessionConfigGroup ?? activeConfigGroup
 
   const handleNewSession = () => {
     if (activeConfigGroupId) {
@@ -206,7 +210,7 @@ export default function ChatPanel() {
                   <strong className="text-sm block truncate leading-tight text-nova-text-primary">
                     OurCode AI
                   </strong>
-                  {activeConfigGroup ? (
+                  {headerGroup ? (
                     <span className="inline-flex items-center gap-1 text-[11px] text-green-500 shrink-0">
                       <span className="w-1 h-1 rounded-full bg-green-500 animate-pulse-dot" />
                       {t('chat.connected')}
@@ -231,7 +235,7 @@ export default function ChatPanel() {
                   )}
                 </div>
                 <span className="text-[11px] text-nova-text-muted block truncate">
-                  {activeConfigGroup ? activeConfigGroup.name : t('chat.selectModelHint')}
+                  {headerGroup ? headerGroup.name : t('chat.selectModelHint')}
                 </span>
               </div>
             </div>

@@ -3,6 +3,7 @@ import { useChatStore } from '@/stores/chatStore'
 import { useI18n } from '@/i18n/useI18n'
 import { formatMs, extractKey } from './ToolStepRow'
 import SubAgentProgressBlock from './SubAgentProgressBlock'
+import CommandStopButton from './CommandStopButton'
 import { buildTraceEntries } from './traceEntries'
 import type { TraceEntry } from './traceEntries'
 import MSIcon from '@/components/Common/icons/MSIcon'
@@ -130,6 +131,10 @@ function TraceRow({ index, entry }: { index: number; entry: TraceEntry }) {
             </div>
           )}
         </div>
+        {/* 运行中的 run_command：行尾直接给「结束」（纯图标，避免挤压高密度行） */}
+        {isTool && entry.toolCall.name === 'run_command' && (
+          <CommandStopButton toolCallId={entry.toolCall.id} compact className="mt-0.5 ml-1" />
+        )}
       </div>
     </div>
   )

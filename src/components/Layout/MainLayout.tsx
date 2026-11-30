@@ -34,6 +34,7 @@ const ProblemsPanel = lazy(() => import('../Editor/ProblemsPanel'))
 const DebugPanel = lazy(() => import('../Editor/DebugPanel'))
 const RecentFilesModal = lazy(() => import('../Editor/RecentFilesModal'))
 const SettingsModal = lazy(() => import('../Settings/SettingsModal'))
+const ClawLoginDialog = lazy(() => import('../Claw/ClawLoginDialog'))
 const CommandPalette = lazy(() => import('../CommandPalette/CommandPalette'))
 const QuickOpen = lazy(() => import('../Sidebar/QuickOpen'))
 const SkillRegistryModal = lazy(() => import('../Skills/SkillRegistryModal'))
@@ -411,6 +412,8 @@ export default function MainLayout() {
       </div>
       <StatusBar />
       {isSettingsOpen && <Suspense fallback={null}><SettingsModal /></Suspense>}
+      {/* 扫码登录弹窗独立挂载：在设置弹层之上，且不随设置关闭而丢失二维码状态 */}
+      <Suspense fallback={null}><ClawLoginDialog /></Suspense>
       {isCommandPaletteOpen && <Suspense fallback={null}><CommandPalette /></Suspense>}
       {isQuickOpenOpen && rootPath && <Suspense fallback={null}><QuickOpen rootPath={rootPath} /></Suspense>}
       {isRecentFilesOpen && <Suspense fallback={null}><RecentFilesModal /></Suspense>}

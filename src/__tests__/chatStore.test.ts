@@ -271,6 +271,58 @@ describe('chatStore message management', () => {
     expect(s.configGroupId).toBe('cfg-longcat')
   })
 
+  it('switchSessionProvider moves the conversation to the new group AND its model', () => {
+    makeSession()
+    useChatStore.getState().updateSessionModel('s1', 'LongCat-2.0', 'cfg-1')
+    const originalConfigState = useConfigStore.getState()
+    try {
+      useConfigStore.setState({
+        configGroups: [
+          { id: 'cfg-1', name: 'A', baseUrl: 'https://a/v1', apiKey: 'k', systemPrompt: '', defaultModel: 'a-default', provider: 'custom', customHeaders: {}, createdAt: 0, updatedAt: 0 },
+          { id: 'cfg-b', name: 'B', baseUrl: 'https://b/v1', apiKey: 'k', systemPrompt: '', defaultModel: 'b-default', provider: 'custom', customHeaders: {}, createdAt: 0, updatedAt: 0 },
+        ] as ApiConfigGroup[],
+        activeConfigGroupId: 'cfg-b',
+        modelsCache: {},
+        customModels: [],
+      })
+
+      useChatStore.getState().switchSessionProvider('s1', 'cfg-b')
+
+      const s = useChatStore.getState().getActiveSession()!
+      // The old provider's model id must not survive on the new provider's key:
+      // runAgentLoop would silently fall back to the new group's default.
+      expect(s.model).toBe('b-default')
+      expect(s.configGroupId).toBe('cfg-b')
+    } finally {
+      useConfigStore.setState(originalConfigState, true)
+    }
+  })
+
+  it('switchSessionProvider keeps the model when the new provider also serves it', () => {
+    makeSession()
+    useChatStore.getState().updateSessionModel('s1', 'shared-model', 'cfg-1')
+    const originalConfigState = useConfigStore.getState()
+    try {
+      useConfigStore.setState({
+        configGroups: [
+          { id: 'cfg-1', name: 'A', baseUrl: 'https://a/v1', apiKey: 'k', systemPrompt: '', defaultModel: 'a-default', provider: 'custom', customHeaders: {}, createdAt: 0, updatedAt: 0 },
+          { id: 'cfg-b', name: 'B', baseUrl: 'https://b/v1', apiKey: 'k', systemPrompt: '', defaultModel: 'b-default', provider: 'custom', customHeaders: {}, createdAt: 0, updatedAt: 0 },
+        ] as ApiConfigGroup[],
+        activeConfigGroupId: 'cfg-b',
+        modelsCache: { 'cfg-b': { models: ['shared-model'], timestamp: Date.now() } },
+        customModels: [],
+      })
+
+      useChatStore.getState().switchSessionProvider('s1', 'cfg-b')
+
+      const s = useChatStore.getState().getActiveSession()!
+      expect(s.model).toBe('shared-model')
+      expect(s.configGroupId).toBe('cfg-b')
+    } finally {
+      useConfigStore.setState(originalConfigState, true)
+    }
+  })
+
   it('exportSession markdown renders roles and content', async () => {
     makeSession()
     addUser('s1', '你好')

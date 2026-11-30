@@ -45,6 +45,7 @@ export default function ModelSelector() {
   const activeSessionId = useChatStore((s) => s.activeSessionId)
   const getActiveSession = useChatStore((s) => s.getActiveSession)
   const updateSessionModel = useChatStore((s) => s.updateSessionModel)
+  const switchSessionProvider = useChatStore((s) => s.switchSessionProvider)
   const openSettings = useUIStore((s) => s.openSettings)
 
   const [showProviderMenu, setShowProviderMenu] = useState(false)
@@ -65,7 +66,12 @@ export default function ModelSelector() {
   const sessionConfigGroup = useConfigStore((s) =>
     activeSession ? s.configGroups.find((g) => g.id === activeSession.configGroupId) : undefined
   )
-  const currentModel = activeSession?.model || sessionConfigGroup?.defaultModel || activeGroup?.defaultModel || ''
+  // Never fall back to the GLOBAL group's default model here: this picker sits
+  // in a specific conversation, and another provider's default is not a model
+  // this conversation can run.
+  const currentModel = activeSession?.model || sessionConfigGroup?.defaultModel || ''
+  // Provider the dropdown should mark as current — the conversation's own one.
+  const shownGroupId = sessionConfigGroup?.id ?? activeConfigGroupId
   // Effective window: the enriched list entry already merges custom config →
   // curated table → catalog; fall back for models not in the current list.
   const currentModelContext = models.find((m) => m.id === currentModel)?.contextWindow
@@ -106,7 +112,12 @@ export default function ModelSelector() {
   const handleProviderSelect = (groupId: string) => {
     setShowProviderMenu(false)
     setShowModelList(false)
-    if (groupId !== activeConfigGroupId) setActiveConfigGroup(groupId)
+    if (groupId === activeConfigGroupId) return
+    setActiveConfigGroup(groupId)
+    // The dropdown above the model list already names this provider, so the
+    // conversation must move with it — otherwise it keeps authenticating and
+    // running against the previous group while the UI shows the new one.
+    if (activeSessionId) switchSessionProvider(activeSessionId, groupId)
   }
 
   const handleModelChange = (modelId: string) => {
@@ -132,8 +143,8 @@ export default function ModelSelector() {
           onClick={() => { setShowProviderMenu(!showProviderMenu); setShowModelList(false) }}
           className="flex items-center gap-1.5 py-1.5 pl-2.5 pr-2 bg-nova-input-bg text-nova-text-secondary rounded-full border border-nova-border text-xs hover:border-nova-accent/40 transition-colors max-w-[45%]"
         >
-          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: activeGroup?.color || 'var(--accent)' }} />
-          <span className="truncate">{activeGroup?.name || '选择提供商'}</span>
+          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: (sessionConfigGroup ?? activeGroup)?.color || 'var(--accent)' }} />
+          <span className="truncate">{(sessionConfigGroup ?? activeGroup)?.name || '选择提供商'}</span>
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="shrink-0 opacity-60"><polyline points="6 9 12 15 18 9" /></svg>
         </button>
 
@@ -203,7 +214,7 @@ export default function ModelSelector() {
             <div className="py-1">
               <div className="text-[11px] font-semibold text-nova-text-muted uppercase tracking-wider px-3 py-1.5">选择 API 配置（提供商）</div>
               {enabledConfigGroups.map((g) => {
-                const active = g.id === activeConfigGroupId
+                const active = g.id === shownGroupId
                 return (
                   <button key={g.id} onClick={() => handleProviderSelect(g.id)}
                     className={`flex items-center gap-2.5 w-full px-3.5 py-2 text-left transition-colors ${

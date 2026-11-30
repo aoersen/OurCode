@@ -35,8 +35,39 @@ export default function ToolCallDetails({ toolCall, result }: ToolCallDetailsPro
   const resultTruncated = resultText.length > RESULT_RENDER_CAP && !showFullResult
   const visibleResult = resultTruncated ? resultText.slice(0, RESULT_RENDER_CAP) : resultText
 
+  // run_command 的命令是这一步的主信息，但 JSON 里的值带引号转义、难读也难复制。
+  // 单独给一个命令块（原文 + 复制 + cwd），参数 JSON 保留给其它字段。
+  const command =
+    toolCall.name === 'run_command' && typeof toolCall.arguments.command === 'string'
+      ? toolCall.arguments.command
+      : ''
+  const commandCwd =
+    command && typeof toolCall.arguments.cwd === 'string' ? toolCall.arguments.cwd : ''
+
   return (
     <div className="border border-nova-border rounded-lg overflow-hidden bg-nova-surface/40">
+      {command && (
+        <div className="px-2.5 pt-1.5 pb-1.5 border-b border-nova-border/60">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] uppercase tracking-wider text-nova-text-muted font-semibold">
+              {t('tool.command')}
+            </span>
+            <button
+              onClick={() => { navigator.clipboard.writeText(command).catch(() => { /* ignore */ }) }}
+              title={t('common.copy')}
+              className="text-[11px] px-1.5 py-0.5 rounded bg-nova-hover border border-nova-border text-nova-text-muted hover:text-nova-text-primary hover:border-nova-accent/40 transition-colors"
+            >
+              {t('common.copy')}
+            </button>
+          </div>
+          <pre className="pt-0.5 text-[12px] font-mono text-nova-text-primary whitespace-pre-wrap break-words leading-[1.55] max-h-40 overflow-y-auto">
+            {command}
+          </pre>
+          {commandCwd && (
+            <div className="mt-0.5 font-mono text-[11px] text-nova-text-muted break-all">cwd: {commandCwd}</div>
+          )}
+        </div>
+      )}
       <div className="px-2.5 pt-1.5 text-[11px] uppercase tracking-wider text-nova-text-muted font-semibold">
         {t('tool.params')}
       </div>

@@ -184,7 +184,13 @@ export default function StatusBar() {
   const sessionGroup = useConfigStore((s) =>
     activeSessionConfigGroupId ? s.configGroups.find((g) => g.id === activeSessionConfigGroupId) : undefined
   )
-  const model = activeSessionModel || sessionGroup?.defaultModel || activeConfigGroup?.defaultModel || ''
+  // Provider shown next to the model. With a conversation open it must be the
+  // conversation's OWN group — the global pick can lag behind (startup restore,
+  // a group that was just disabled), which read as "the wrong provider/model".
+  const shownConfigGroup = sessionGroup ?? activeConfigGroup
+  // Same fallback chain the chat loop uses — without the global group's default
+  // model leaking into a conversation that belongs to another provider.
+  const model = activeSessionModel || sessionGroup?.defaultModel || (activeSessionConfigGroupId ? '' : activeConfigGroup?.defaultModel) || ''
   const modelInfo = models.find((m) => m.id === model)
   // Hand-configured ids (relay aliases like `grok/auto`) may not be in the
   // provider's list — keep the current selection visible as a row.
@@ -350,7 +356,8 @@ export default function StatusBar() {
           </>
         )}
 
-        {/* Config group switcher */}
+        {/* Config group switcher — follows the CONVERSATION's provider, not the
+            global pick: a conversation is what will actually run next. */}
         {selectableConfigGroups.length > 0 && (
           <div className="relative" ref={configMenuRef}>
             <button
@@ -358,10 +365,10 @@ export default function StatusBar() {
               onClick={() => setShowConfigMenu(!showConfigMenu)}
               title={t('statusBar.switchConfigGroup')}
             >
-              <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: activeConfigGroup?.color || '#3b82f6' }} />
+              <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: shownConfigGroup?.color || '#3b82f6' }} />
               <span className="truncate">
-                {activeConfigGroup
-                  ? activeConfigGroup.name?.trim() || t('statusBar.unnamedGroup')
+                {shownConfigGroup
+                  ? shownConfigGroup.name?.trim() || t('statusBar.unnamedGroup')
                   : t('statusBar.notConfigured')}
               </span>
             </button>
@@ -371,13 +378,21 @@ export default function StatusBar() {
                   <button
                     key={g.id}
                     className={`w-full text-left px-3 py-1.5 text-xs hover:bg-nova-accent/15 flex items-center gap-2 ${
-                      g.id === activeConfigGroupId ? 'text-nova-accent font-medium' : 'text-nova-text-secondary'
+                      g.id === shownConfigGroup?.id ? 'text-nova-accent font-medium' : 'text-nova-text-secondary'
                     }`}
-                    onClick={() => { setActiveConfigGroup(g.id); setShowConfigMenu(false) }}
+                    onClick={() => {
+                      setActiveConfigGroup(g.id)
+                      // Switching provider is a change OF THIS CONVERSATION —
+                      // bind it (and its model) right away so the model pill,
+                      // the list and the next request all agree.
+                      const sid = useChatStore.getState().activeSessionId
+                      if (sid) useChatStore.getState().switchSessionProvider(sid, g.id)
+                      setShowConfigMenu(false)
+                    }}
                   >
                     {/* 固定宽度勾位：不加空位时「✓」会把文字挤成两列，看起来像
                         两条不同缩进的列表。 */}
-                    <span className="w-3 shrink-0 text-[10px]">{g.id === activeConfigGroupId ? '✓' : ''}</span>
+                    <span className="w-3 shrink-0 text-[10px]">{g.id === shownConfigGroup?.id ? '✓' : ''}</span>
                     <span className="truncate">{g.name?.trim() || t('statusBar.unnamedGroup')}</span>
                   </button>
                 ))}
