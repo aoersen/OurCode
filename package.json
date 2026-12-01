@@ -1,6 +1,6 @@
 {
   "name": "ourcode-ide",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "description": "AI-powered code editor with multi-provider support and editable chat history",
   "author": {
     "name": "OurCode",
