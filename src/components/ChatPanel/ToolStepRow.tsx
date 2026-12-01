@@ -139,7 +139,10 @@ export default function ToolStepRow({ toolCall, result, rejected, suspended = fa
   return (
     <div className="flex flex-col gap-1">
       {/* The chip row */}
-      <div className={`flex max-w-full items-start gap-1 rounded-md border transition-colors select-none ${pillCls}`}>
+      <div
+        data-tool-pill=""
+        className={`flex max-w-full items-start gap-1 rounded-md border transition-colors select-none ${pillCls}`}
+      >
         <button
           onClick={() => setExpanded(!expanded)}
           title={title}

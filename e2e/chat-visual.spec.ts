@@ -157,9 +157,9 @@ test('聊天区视觉截图（极简纯净版）', async () => {
       const msgScroll = document.querySelector('.overflow-y-auto.px-6') as HTMLElement | null
       const inputWrap = document.querySelector('.border-t.border-nova-border.p-3') as HTMLElement | null
       // 工具 chip：找带 font-mono 文字的工具行按钮（read_file/edit_file 等）
-      const toolChip = Array.from(document.querySelectorAll('button')).find((b) =>
-        b.className.includes('rounded-md') && b.className.includes('border') && !!b.querySelector('.font-mono'),
-      ) as HTMLElement | null
+      // 工具 chip：胶囊外壳是 div（内部还有展开按钮与「结束」按钮），用
+      // data-tool-pill 定位，样式仍取外壳的底色/边框。
+      const toolChip = document.querySelector('[data-tool-pill]') as HTMLElement | null
       // 计划卡：极简纯净版 V2 内嵌决策卡 —— role=region 且左侧 2px 边线的那张
       const planCard = Array.from(document.querySelectorAll('[role="region"]')).find(
         (p) => getComputedStyle(p).borderLeftWidth === '2px',
@@ -250,9 +250,7 @@ test('聊天区视觉截图（极简纯净版）', async () => {
       await win.screenshot({ path: 'test-results/chat-visual-2-expanded.png' })
 
       const chip = await win.evaluate(() => {
-        const btn = Array.from(document.querySelectorAll('button')).find(
-          (b) => b.className.includes('rounded-md') && b.className.includes('border') && !!b.querySelector('.font-mono'),
-        ) as HTMLElement | null
+        const btn = document.querySelector('[data-tool-pill]') as HTMLElement | null
         if (!btn) return null
         const cs = getComputedStyle(btn)
         const icon = btn.querySelector('svg[data-icon]')
