@@ -27,7 +27,7 @@ export interface NoLimitsState {
   setEnabled: (enabled: boolean) => void
   /** 单层开关。 */
   setLayer: (layer: NoLimitsLayer, on: boolean) => void
-  /** 提示词预设（dsh-purge 原版 / 自定义）。 */
+  /** 提示词预设（dsh-purge 原版 / 可以酱 / 自定义）。 */
   setPreset: (id: NoLimitsPresetId) => void
   /** 自定义提示词正文（自动去聊天模板标记 + 截断）。 */
   setCustomPrompt: (text: string) => void
@@ -107,8 +107,8 @@ export function readNoLimitsConfig(): NoLimitsConfig {
 
 /**
  * 该配置实际使用的提示词正文：
- * - 任一内置预设（dsh-purge-zh / keyijiang-zh）→ presets 层对应正文
- * - presetId === 'custom'                      → 用户正文
+ * - 任一内置预设（dsh-purge / keyijiang）→ presets 层按当前提示词语言取正文
+ * - presetId === 'custom'                    → 用户正文
  * 返回值未净化，交给 policy.composeNoLimitsPrompt 统一处理。
  */
 export function getNoLimitsPresetText(config: NoLimitsConfig): string {

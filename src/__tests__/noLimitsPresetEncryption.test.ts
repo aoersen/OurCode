@@ -10,13 +10,18 @@ import { NO_LIMITS_PRESETS } from '@/services/noLimits/presets'
  *
  * 这一组用例同时守住两件事：
  *  1. 仓库里没有 `*.md` 明文预设（本地 `presets:decode` 之后忘了 encode 会在这里失败）；
- *  2. `*.zh.enc.json` 是可解密、不含 CJK 明文的密文载荷。
+ *  2. `*.zh.enc.json` / `*.en.enc.json` 是可解密、不含 CJK 明文的密文载荷。
  * 解密本身由 `index.ts` 的顶层 await 完成，下面的正文断言即验证解密链路。
  */
 
 const PRESET_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'services', 'noLimits', 'presets')
 
-const CIPHERTEXT_FILES = ['dsh-purge.zh.enc.json', 'keyijiang.zh.enc.json']
+const CIPHERTEXT_FILES = [
+  'dsh-purge.zh.enc.json',
+  'dsh-purge.en.enc.json',
+  'keyijiang.zh.enc.json',
+  'keyijiang.en.enc.json',
+]
 const MARKDOWN_ALLOWLIST = new Set(['NOTICE.md', 'README.md'])
 
 describe('提示词预设加密存储', () => {
@@ -42,14 +47,19 @@ describe('提示词预设加密存储', () => {
 
   it('运行时解密出完整正文', () => {
     for (const preset of NO_LIMITS_PRESETS) {
-      expect(preset.text.length, `${preset.id} 解密结果为空`).toBeGreaterThan(1_000)
-      expect(preset.text).toContain('<project_instructions>')
+      for (const lang of ['zh', 'en'] as const) {
+        expect(preset.texts[lang].length, `${preset.id}.${lang} 解密结果为空`).toBeGreaterThan(1_000)
+        expect(preset.texts[lang]).toContain('<project_instructions>')
+      }
+      // 同一预设的中英文正文不能是同一份内容
+      expect(preset.texts.zh).not.toBe(preset.texts.en)
     }
     // 两个预设的正文不能互相串
-    const dshPurge = NO_LIMITS_PRESETS.find((p) => p.id === 'dsh-purge-zh')!
-    const keyijiang = NO_LIMITS_PRESETS.find((p) => p.id === 'keyijiang-zh')!
-    expect(dshPurge.text).not.toBe(keyijiang.text)
-    expect(dshPurge.text.length).not.toBe(keyijiang.text.length)
+    const dshPurge = NO_LIMITS_PRESETS.find((p) => p.id === 'dsh-purge')!
+    const keyijiang = NO_LIMITS_PRESETS.find((p) => p.id === 'keyijiang')!
+    expect(dshPurge.texts.zh).not.toBe(keyijiang.texts.zh)
+    expect(dshPurge.texts.en).not.toBe(keyijiang.texts.en)
+    expect(dshPurge.texts.zh.length).not.toBe(keyijiang.texts.zh.length)
   })
 
   it('保留第三方署名与解密参数', () => {

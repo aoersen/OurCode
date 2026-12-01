@@ -5,27 +5,29 @@
 | 文件 | 说明 |
 | --- | --- |
 | `dsh-purge.zh.enc.json` | 上游 dsh-purge 中文预设的 AES-256-GCM 密文 |
-| `keyijiang.zh.enc.json` | 本项目内置「可以酱」人格的 AES-256-GCM 密文 |
+| `dsh-purge.en.enc.json` | 同一预设的英文正文（本项目翻译）密文 |
+| `keyijiang.zh.enc.json` | 本项目内置「可以酱」人格的中文密文 |
+| `keyijiang.en.enc.json` | 「可以酱」人格的英文密文 |
 | `cipher.meta.json` | 算法版本、KDF 材料与 AAD（运行时解密用） |
 | `cipher.ts` | 运行时解密（WebCrypto，模块加载时执行一次） |
-| `index.ts` | 预设元数据 + 解密后的正文 |
+| `index.ts` | 预设元数据 + 按提示词语言选择解密后的正文 |
 | `NOTICE.md` | 第三方署名（dsh-purge，Apache-2.0） |
 
 明文只在两种时刻出现：应用加载 `index.ts` 时解密到内存；维护者本地执行
-`npm run presets:decode` 时写到被 `.gitignore` 排除的 `*.zh.md`。
+`npm run presets:decode` 时写到被 `.gitignore` 排除的 `*.zh.md` / `*.en.md`。
 
 ## 维护流程
 
 ```bash
-# 1. 解出明文到本目录（*.zh.md，已被 gitignore）
+# 1. 解出明文到本目录（*.zh.md / *.en.md，已被 gitignore）
 npm run presets:decode
 
-# 2. 编辑 src/services/noLimits/presets/keyijiang.zh.md（或 dsh-purge.zh.md）
+# 2. 编辑对应语言的明文，例如 src/services/noLimits/presets/keyijiang.en.md
 
 # 3. 重新加密（会覆盖 *.enc.json，并在成功后删除本地明文）
 npm run presets:encode
 
-# 4. 校验：无明文残留 + 两个密文都能解密 + NOTICE 仍在
+# 4. 校验：无明文残留 + 四个密文都能解密 + NOTICE 仍在
 npm run presets:check
 ```
 

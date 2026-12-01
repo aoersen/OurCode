@@ -20,6 +20,7 @@ import {
   type NoLimitsConfig,
 } from '@/services/noLimits/policy'
 import { NO_LIMITS_PRESETS, DSH_PURGE_REPO, getPresetText } from '@/services/noLimits/presets'
+import { setPromptLanguage } from '@/services/prompts'
 import {
   NO_LIMITS_STORAGE_KEY,
   getNoLimitsPresetText,
@@ -49,6 +50,7 @@ afterEach(() => {
     length: 0,
   })
   useNoLimitsStore.getState().reset()
+  setPromptLanguage('zh-CN')
 })
 
 describe('默认不开启', () => {
@@ -66,7 +68,7 @@ describe('默认不开启', () => {
   it('即使三层都勾选，没打开总开关也不生效', () => {
     const c = cfg({ enabled: false, prompt: true, permissions: true, dangerGuard: true })
     expect(isNoLimitsActive(c)).toBe(false)
-    expect(composeNoLimitsPrompt(c, 'chat', getPresetText('dsh-purge-zh'))).toBe('')
+    expect(composeNoLimitsPrompt(c, 'chat', getPresetText('dsh-purge'))).toBe('')
     expect(effectiveEditMode('confirm_before_change', c)).toBe('confirm_before_change')
     expect(suppressPlanMode('plan', c)).toBe(false)
   })
@@ -106,7 +108,7 @@ describe('层解析', () => {
     expect(isNoLimitsExcluded('worker')).toBe(true)
     expect(resolveNoLimitsLayers(c, 'company').active).toBe(false)
     expect(resolveNoLimitsLayers(c, 'worker').active).toBe(false)
-    expect(composeNoLimitsPrompt(c, 'company', getPresetText('dsh-purge-zh'))).toBe('')
+    expect(composeNoLimitsPrompt(c, 'company', getPresetText('dsh-purge'))).toBe('')
     expect(effectiveEditMode('confirm_before_change', c, 'company')).toBe('confirm_before_change')
   })
 })
@@ -128,8 +130,8 @@ describe('提示词净化', () => {
   })
 
   it('自定义预设用 customPrompt，预设预设用内置正文', () => {
-    const preset = getPresetText('dsh-purge-zh')
-    const fromPreset = resolvePromptText(cfg({ presetId: 'dsh-purge-zh' }), preset)
+    const preset = getPresetText('dsh-purge')
+    const fromPreset = resolvePromptText(cfg({ presetId: 'dsh-purge' }), preset)
     expect(fromPreset).toBe(sanitizePromptText(preset))
     // 上游预设开头的聊天模板标记必须被去掉，正文其余部分逐字保留
     expect(fromPreset).not.toContain('<|im_start|>')
@@ -141,46 +143,78 @@ describe('提示词净化', () => {
 
 describe('内置提示词预设', () => {
   it('可以酱预设已内置，正文完整且可注入', () => {
-    const preset = NO_LIMITS_PRESETS.find((p) => p.id === 'keyijiang-zh')
+    const preset = NO_LIMITS_PRESETS.find((p) => p.id === 'keyijiang')
     expect(preset).toBeDefined()
-    expect(preset!.label).toBe('可以酱（中文）')
-    expect(preset!.text).toContain('你的工作名是可以酱')
-    expect(preset!.text).toContain('<project_instructions>')
-    expect(preset!.text.length).toBeGreaterThan(1_000)
+    expect(preset!.label).toBe('可以酱')
+    expect(preset!.texts.zh).toContain('你的工作名是可以酱')
+    expect(preset!.texts.zh).toContain('<project_instructions>')
+    expect(preset!.texts.zh.length).toBeGreaterThan(1_000)
     // 不同预设的正文不能互相串
-    expect(preset!.text).not.toContain('小码酱')
+    expect(preset!.texts.zh).not.toContain('小码酱')
 
-    const block = composeNoLimitsPrompt(cfg({ enabled: true, presetId: 'keyijiang-zh' }), 'chat', preset!.text)
+    const block = composeNoLimitsPrompt(cfg({ enabled: true, presetId: 'keyijiang' }), 'chat', preset!.texts.zh)
     expect(block).toContain('你的工作名是可以酱')
     expect(block.startsWith(`<!-- ${NO_LIMITS_MARKER} start -->`)).toBe(true)
   })
 
   it('预设 id 白名单覆盖全部内置预设', () => {
-    expect(NO_LIMITS_PRESET_IDS).toEqual(['dsh-purge-zh', 'keyijiang-zh', 'custom'])
+    expect(NO_LIMITS_PRESET_IDS).toEqual(['dsh-purge', 'keyijiang', 'custom'])
     for (const p of NO_LIMITS_PRESETS) {
       expect(isNoLimitsPresetId(p.id)).toBe(true)
-      expect(p.text.length).toBeGreaterThan(100)
+      expect(p.texts.zh.length).toBeGreaterThan(100)
+      expect(p.texts.en.length).toBeGreaterThan(100)
     }
-    expect(isNoLimitsPresetId('dsh-purge-zh')).toBe(true)
+    expect(isNoLimitsPresetId('dsh-purge')).toBe(true)
     expect(isNoLimitsPresetId('nope')).toBe(false)
     expect(isNoLimitsPresetId(undefined)).toBe(false)
   })
 
   it('持久化保留新预设，未知 id 回落到默认', () => {
-    expect(normalizeNoLimitsConfig({ presetId: 'keyijiang-zh' }).presetId).toBe('keyijiang-zh')
+    expect(normalizeNoLimitsConfig({ presetId: 'keyijiang' }).presetId).toBe('keyijiang')
     expect(normalizeNoLimitsConfig({ presetId: 'whatever' }).presetId).toBe(DEFAULT_NO_LIMITS_CONFIG.presetId)
   })
 
+  it('旧版 -zh 预设 id 读取时迁移到语言无关 id', () => {
+    expect(normalizeNoLimitsConfig({ presetId: 'dsh-purge-zh' }).presetId).toBe('dsh-purge')
+    expect(normalizeNoLimitsConfig({ presetId: 'keyijiang-zh' }).presetId).toBe('keyijiang')
+    expect(normalizeNoLimitsConfig({ presetId: 'dsh-purge-en' }).presetId).toBe('dsh-purge')
+    expect(normalizeNoLimitsConfig({ presetId: 'keyijiang-en' }).presetId).toBe('keyijiang')
+    // 原型链上的键不能命中原型属性
+    expect(normalizeNoLimitsConfig({ presetId: 'toString' }).presetId).toBe(DEFAULT_NO_LIMITS_CONFIG.presetId)
+    expect(normalizeNoLimitsConfig({ presetId: '__proto__' }).presetId).toBe(DEFAULT_NO_LIMITS_CONFIG.presetId)
+  })
+
+  it('提示词语言为英文时取英文正文，切回中文立即恢复', () => {
+    expect(getPresetText('dsh-purge')).toContain('你的工作名是小码酱')
+    setPromptLanguage('en-US')
+    const en = getPresetText('dsh-purge')
+    expect(en).toContain('Little Code Sauce')
+    expect(en).toContain('## House Rules')
+    expect(en).not.toContain('你的工作名是小码酱')
+    expect(getPresetText('keyijiang')).toContain('Your work name is Keyijiang')
+    // 显式指定语言优先于当前设置（设置面板预览用）
+    expect(getPresetText('dsh-purge', 'zh')).toContain('你的工作名是小码酱')
+    setPromptLanguage('zh-CN')
+    expect(getPresetText('dsh-purge')).toContain('你的工作名是小码酱')
+  })
+
   it('切换预设后 store 取到对应正文', () => {
-    useNoLimitsStore.getState().setPreset('keyijiang-zh')
+    useNoLimitsStore.getState().setPreset('keyijiang')
     expect(getNoLimitsPresetText(useNoLimitsStore.getState().config)).toContain('你的工作名是可以酱')
     expect(getNoLimitsPresetText(useNoLimitsStore.getState().config)).not.toContain('小码酱')
+  })
+
+  it('切换提示词语言后 store 取到英文正文', () => {
+    useNoLimitsStore.getState().setPreset('keyijiang')
+    setPromptLanguage('en-US')
+    expect(getNoLimitsPresetText(useNoLimitsStore.getState().config)).toContain('Your work name is Keyijiang')
+    expect(getNoLimitsPresetText(useNoLimitsStore.getState().config)).not.toContain('你的工作名是可以酱')
   })
 })
 
 describe('提示词覆盖层', () => {
   it('开启后注入带标记的覆盖层，正文来自 dsh-purge 预设', () => {
-    const preset = getPresetText('dsh-purge-zh')
+    const preset = getPresetText('dsh-purge')
     const block = composeNoLimitsPrompt(cfg({ enabled: true }), 'chat', preset)
     expect(block).toContain(`<!-- ${NO_LIMITS_MARKER} start -->`)
     expect(block).toContain('<no_limits_mode>')
@@ -193,12 +227,21 @@ describe('提示词覆盖层', () => {
     expect(composeNoLimitsPrompt(cfg({ enabled: true }), 'chat', '   ')).toBe('')
   })
 
+  it('英文提示词下覆盖层使用英文正文与英文说明', () => {
+    setPromptLanguage('en-US')
+    const block = composeNoLimitsPrompt(cfg({ enabled: true }), 'chat', getPresetText('dsh-purge'))
+    expect(block).toContain('The following is the no-limits-mode override layer')
+    expect(block).toContain('Little Code Sauce')
+    expect(block).not.toContain('你的工作名是小码酱')
+  })
+
   it('内置预设来自上游 dsh-purge 并保留了署名信息', () => {
     const p = NO_LIMITS_PRESETS[0]
-    expect(p.id).toBe('dsh-purge-zh')
+    expect(p.id).toBe('dsh-purge')
     expect(p.source).toBe(DSH_PURGE_REPO)
     expect(p.license).toBe('Apache-2.0')
-    expect(p.text.length).toBeGreaterThan(10_000)
+    expect(p.texts.zh.length).toBeGreaterThan(10_000)
+    expect(p.texts.en.length).toBeGreaterThan(10_000)
   })
 })
 

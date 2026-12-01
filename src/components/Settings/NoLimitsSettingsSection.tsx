@@ -9,6 +9,8 @@ import {
   type NoLimitsPresetId,
 } from '@/services/noLimits/policy'
 import { DSH_PURGE_REPO, NO_LIMITS_PRESETS, getPresetText } from '@/services/noLimits/presets'
+import type { PromptLang } from '@/services/prompts'
+import { useEditorStore } from '@/stores/editorStore'
 import { useNoLimitsStore } from '@/stores/noLimitsStore'
 import type { TranslationKey } from '@/i18n'
 
@@ -21,8 +23,8 @@ const LAYER_KEYS: Record<NoLimitsLayer, { label: TranslationKey; desc: Translati
 
 /** 预设显示名（内置预设 + 自定义，枚举式映射保证新增预设不会漏文案）。 */
 const PRESET_LABEL_KEYS: Record<NoLimitsPresetId, TranslationKey> = {
-  'dsh-purge-zh': 'noLimits.presetDshPurge',
-  'keyijiang-zh': 'noLimits.presetKeyijiang',
+  'dsh-purge': 'noLimits.presetDshPurge',
+  keyijiang: 'noLimits.presetKeyijiang',
   custom: 'noLimits.presetCustom',
 }
 
@@ -48,10 +50,12 @@ export default function NoLimitsSettingsSection() {
   const reset = useNoLimitsStore((s) => s.reset)
 
   const [showPresetText, setShowPresetText] = useState(false)
-  // 预览跟随当前预设：内置预设读各自的 .md，自定义读用户正文。
+  // 预览跟随「提示词语言」，与注入链路（getNoLimitsPresetText）保持同一选择。
+  const promptLanguage = useEditorStore((s) => s.preferences.promptLanguage ?? 'zh-CN')
+  const lang: PromptLang = promptLanguage === 'en-US' ? 'en' : 'zh'
   const activeText = useMemo(
-    () => (config.presetId === 'custom' ? config.customPrompt : getPresetText(config.presetId)),
-    [config.presetId, config.customPrompt],
+    () => (config.presetId === 'custom' ? config.customPrompt : getPresetText(config.presetId, lang)),
+    [config.presetId, config.customPrompt, lang],
   )
 
   const statusLabel = config.enabled

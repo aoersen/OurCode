@@ -27,7 +27,9 @@ const META_PATH = join(PRESET_DIR, 'cipher.meta.json')
 
 const PRESETS = [
   { id: 'dsh-purge-zh', base: 'dsh-purge.zh' },
+  { id: 'dsh-purge-en', base: 'dsh-purge.en' },
   { id: 'keyijiang-zh', base: 'keyijiang.zh' },
+  { id: 'keyijiang-en', base: 'keyijiang.en' },
 ]
 
 const meta = JSON.parse(await readFile(META_PATH, 'utf8'))

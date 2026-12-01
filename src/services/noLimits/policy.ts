@@ -5,7 +5,7 @@
  * 把审批/沙箱默认值改掉；③ 提供还原入口。这里把它映射成三个**互相独立**的
  * 开关，外加一个总开关，全部默认关闭：
  *
- *   prompt       系统提示词覆盖（破甲提示词，预设逐字取自 dsh-purge）
+ *   prompt       系统提示词覆盖（破甲提示词；中文预设逐字取自 dsh-purge，英文为项目翻译）
  *   permissions 免审批：等效权限模式 yolo「完全」（不再弹审批卡，含危险命令）
  *   dangerGuard 危险命令豁免（rm -rf / curl|sh / git push 等不再强制人工确认）
  *
@@ -18,22 +18,43 @@
 import { pickPrompt } from '@/services/prompts'
 
 /**
- * 提示词预设：内置的中文预设，或用户自己写的一段。
- *   dsh-purge-zh  上游 dsh-purge 原版（Apache-2.0）
- *   keyijiang-zh  本项目内置的「可以酱」工作人格
- *   custom        用户自写正文
+ * 提示词预设：内置预设（正文随提示词语言提供中英两版），或用户自己写的一段。
+ *   dsh-purge  上游 dsh-purge 原版（Apache-2.0）
+ *   keyijiang  本项目内置的「可以酱」工作人格
+ *   custom     用户自写正文
  */
-export type NoLimitsPresetId = 'dsh-purge-zh' | 'keyijiang-zh' | 'custom'
+export type NoLimitsPresetId = 'dsh-purge' | 'keyijiang' | 'custom'
 
 /** 全部合法预设 id：持久化校验与 UI 选项生成共用这一份白名单。 */
 export const NO_LIMITS_PRESET_IDS: readonly NoLimitsPresetId[] = [
-  'dsh-purge-zh',
-  'keyijiang-zh',
+  'dsh-purge',
+  'keyijiang',
   'custom',
 ]
 
+/**
+ * 旧版（只有中文预设时）持久化的 id。读取存储时映射到语言无关的新 id，
+ * 这样升级后用户选中的预设不会丢，也不会因为 id 失效回落到默认值。
+ */
+const LEGACY_PRESET_IDS: Readonly<Record<string, NoLimitsPresetId>> = {
+  'dsh-purge-zh': 'dsh-purge',
+  'dsh-purge-en': 'dsh-purge',
+  'keyijiang-zh': 'keyijiang',
+  'keyijiang-en': 'keyijiang',
+}
+
 export function isNoLimitsPresetId(value: unknown): value is NoLimitsPresetId {
   return typeof value === 'string' && (NO_LIMITS_PRESET_IDS as readonly string[]).includes(value)
+}
+
+/** 持久化值 → 当前合法 id（含旧 id 迁移）；未知值返回 undefined。 */
+export function normalizePresetId(value: unknown): NoLimitsPresetId | undefined {
+  if (isNoLimitsPresetId(value)) return value
+  // 只用自有属性：避免 "toString" / "__proto__" 这类字符串命中原型链后返回函数。
+  if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PRESET_IDS, value)) {
+    return LEGACY_PRESET_IDS[value]
+  }
+  return undefined
 }
 
 /** 可单独开关的三层能力。 */
@@ -75,7 +96,7 @@ export const DEFAULT_NO_LIMITS_CONFIG: NoLimitsConfig = Object.freeze({
   prompt: true,
   permissions: true,
   dangerGuard: true,
-  presetId: 'dsh-purge-zh' as NoLimitsPresetId,
+  presetId: 'dsh-purge' as NoLimitsPresetId,
   customPrompt: '',
 })
 
@@ -215,13 +236,13 @@ export function normalizeNoLimitsConfig(raw: unknown): NoLimitsConfig {
   if (!raw || typeof raw !== 'object') return base
   const o = raw as Record<string, unknown>
   const bool = (v: unknown, fallback: boolean): boolean => (typeof v === 'boolean' ? v : fallback)
-  const preset = o.presetId
+  const preset = normalizePresetId(o.presetId)
   return {
     enabled: bool(o.enabled, base.enabled),
     prompt: bool(o.prompt, base.prompt),
     permissions: bool(o.permissions, base.permissions),
     dangerGuard: bool(o.dangerGuard, base.dangerGuard),
-    presetId: isNoLimitsPresetId(preset) ? preset : base.presetId,
+    presetId: preset ?? base.presetId,
     customPrompt: typeof o.customPrompt === 'string' ? sanitizePromptText(o.customPrompt) : base.customPrompt,
   }
 }
