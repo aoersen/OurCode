@@ -6,6 +6,7 @@
  * user can fix issues before committing.
  */
 import { sendLLMRequest } from '@/services/llm/LLMClient'
+import { pickPrompt, promptLang } from '@/services/prompts'
 import { ApiConfigGroup } from '@/types'
 
 export interface LifeguardFinding {
@@ -31,16 +32,32 @@ git diff:
 {diff}
 \`\`\``
 
+const LIFEGUARD_PROMPT_EN = `You are a code reviewer. Review the git diff below and find potential defects:
+- Logic errors (wrong conditions, missing boundary handling, races)
+- Null/undefined access, resource leaks, unhandled error paths
+- Security problems (injection, path traversal, secret leakage)
+- Obvious behavior regressions
+
+Output only a JSON array in this shape:
+[{"severity":"error|warning|info","file":"file name","line":line number (optional),"message":"problem description","suggestion":"fix suggestion (optional)"}]
+No other text or markdown. Output [] when nothing is found.
+
+git diff:
+\`\`\`
+{diff}
+\`\`\``
+
 /** Run a Lifeguard check on a diff. Throws on unrecoverable errors. */
 export async function runLifeguardCheck(
   diff: string,
   configGroup: ApiConfigGroup,
 ): Promise<LifeguardFinding[]> {
-  const prompt = LIFEGUARD_PROMPT.replace('{diff}', diff.slice(0, 20000) || '(空 diff)')
+  const template = promptLang() === 'en' ? LIFEGUARD_PROMPT_EN : LIFEGUARD_PROMPT
+  const prompt = template.replace('{diff}', diff.slice(0, 20000) || pickPrompt('(空 diff)', '(empty diff)'))
   const req = {
     model: configGroup.defaultModel || '',
     messages: [
-      { role: 'system' as const, content: '你只输出合法的 JSON，不输出其他内容。' },
+      { role: 'system' as const, content: pickPrompt('你只输出合法的 JSON，不输出其他内容。', 'Output valid JSON only, nothing else.') },
       { role: 'user' as const, content: prompt },
     ],
     stream: false,

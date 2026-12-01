@@ -4,6 +4,7 @@
 import { Tool, ToolDefinition } from './types'
 import type { SubAgentOptions } from '@/services/subagents/subagentRunner'
 import { shellEnvironmentNote } from '@/utils/platform'
+import { pickPrompt } from '@/services/prompts'
 import { clawChannelMeta } from '@shared/claw'
 
 export function createToolRegistry(): Tool[] {
@@ -108,9 +109,13 @@ export function createToolRegistry(): Tool[] {
         'Search for text content within files. Default mode "files" returns matching file paths with per-file match counts ' +
         '(compact — use this first to locate where something lives). Set mode="content" to get matching lines with line numbers. ' +
         'Ignored files (.gitignore: build output, dependencies) are skipped by default. ' +
-        'query 默认按字面文本（大小写不敏感）搜索；搜索带括号/点号等特殊字符的模式时，' +
-        '要么不转义直接传原文，要么设置 regex=true 并按正则转义后传入。' +
-        'path 可以是目录，也可以是单个文件路径；要缩小范围请用 filePattern（如 "*.ts,*.tsx"），不要传文件路径来当目录。',
+        pickPrompt(
+          'query 默认按字面文本（大小写不敏感）搜索；搜索带括号/点号等特殊字符的模式时，' +
+            '要么不转义直接传原文，要么设置 regex=true 并按正则转义后传入。' +
+            'path 可以是目录，也可以是单个文件路径；要缩小范围请用 filePattern（如 "*.ts,*.tsx"），不要传文件路径来当目录。',
+          'query is matched as literal text (case-insensitive) by default; for patterns containing brackets, dots, or other special characters, either pass the raw text unescaped or set regex=true and pass a properly escaped regex. ' +
+            'path may be a directory or a single file path; narrow with filePattern (e.g. "*.ts,*.tsx") instead of passing a file path as a directory.',
+        ),
       parameters: {
         type: 'object',
         properties: {
@@ -240,9 +245,14 @@ export function createToolRegistry(): Tool[] {
       name: 'delete_file',
       description:
         'Delete a file or directory. Use with caution! ' +
-        '公司模式：删除前会做一次预检（是否项目内、是否可回退、是否位于用户数据/系统目录）。' +
-        '请用 reason 说明"为什么必须删除、删掉后由什么替代"——笼统的理由会被标记为 questionable。' +
-        '盘根、系统目录、用户主目录根、工作区根、.git 以及工作区外不可重建的目录会被拒绝。',
+        pickPrompt(
+          '公司模式：删除前会做一次预检（是否项目内、是否可回退、是否位于用户数据/系统目录）。' +
+            '请用 reason 说明"为什么必须删除、删掉后由什么替代"——笼统的理由会被标记为 questionable。' +
+            '盘根、系统目录、用户主目录根、工作区根、.git 以及工作区外不可重建的目录会被拒绝。',
+          'Company mode: a preflight runs before deletion (inside the project, revertible, not in user-data/system directories). ' +
+            'Use reason to explain "why it must be deleted and what replaces it" — vague reasons are marked questionable. ' +
+            'Filesystem roots, system directories, user-home roots, the workspace root, .git, and non-rebuildable directories outside the workspace are refused.',
+        ),
       parameters: {
         type: 'object',
         properties: {
@@ -266,11 +276,16 @@ export function createToolRegistry(): Tool[] {
           reason: typeof args.reason === 'string' ? args.reason : undefined,
         })
         if (report.blockReason) {
-          return `已拒绝：${report.blockReason}\n${report.summary}`
+          return pickPrompt(`已拒绝：${report.blockReason}\n${report.summary}`, `Refused: ${report.blockReason}\n${report.summary}`)
         }
         const result = await deleteFileOrDir(target)
         return `${report.summary}\n${result}${
-          report.necessity === 'questionable' ? '\n提示：删除理由较笼统，已标记为 questionable（可在时间线里查看并回退）。' : ''
+          report.necessity === 'questionable'
+            ? pickPrompt(
+                '\n提示：删除理由较笼统，已标记为 questionable（可在时间线里查看并回退）。',
+                '\nHint: the deletion reason is vague and was marked questionable (reviewable and revertible in the timeline).',
+              )
+            : ''
         }`
       },
       requiresApproval: true,
@@ -279,11 +294,17 @@ export function createToolRegistry(): Tool[] {
       name: 'run_command',
       description:
         'Execute a shell command in the given directory. Returns stdout/stderr. ' +
-        '注意：① 有专用工具时不要用它——文件/搜索用 read_file/search_in_files，git 用 git_status/git_diff/git_log/git_add/git_commit/git_split_commit（本工具需要审批，会打断流程）；' +
-        `② ${shellEnvironmentNote()}；` +
-        '③ 命令默认 30 秒超时会被中断——构建/测试/安装等长命令必须设置 timeoutMs（如 120000），若仍超时说明它确实需要更长时间，不要重复执行同一命令；' +
-        '④ dev server / watch / 需要交互输入这类不会自己退出的命令，必须用 background=true（它在集成终端里跑，随后用 read_terminal_output 读、stop_terminal 停），' +
-        '用前台调用只会被超时杀掉。',
+        pickPrompt(
+          '注意：① 有专用工具时不要用它——文件/搜索用 read_file/search_in_files，git 用 git_status/git_diff/git_log/git_add/git_commit/git_split_commit（本工具需要审批，会打断流程）；' +
+            `② ${shellEnvironmentNote()}；` +
+            '③ 命令默认 30 秒超时会被中断——构建/测试/安装等长命令必须设置 timeoutMs（如 120000），若仍超时说明它确实需要更长时间，不要重复执行同一命令；' +
+            '④ dev server / watch / 需要交互输入这类不会自己退出的命令，必须用 background=true（它在集成终端里跑，随后用 read_terminal_output 读、stop_terminal 停），' +
+            '用前台调用只会被超时杀掉。',
+          'Notes: (1) Do not use it when a dedicated tool exists — use read_file/search_in_files for files and git_status/git_diff/git_log/git_add/git_commit/git_split_commit for git (this tool needs approval and interrupts the flow); ' +
+            `(2) ${shellEnvironmentNote()}; ` +
+            '(3) commands are interrupted after the default 30s timeout — long commands (build/test/install) must set timeoutMs (e.g. 120000); if it still times out the command genuinely needs longer, so do not rerun the same command repeatedly; ' +
+            '(4) processes that never exit (dev servers, watchers, commands that need interactive input) must use background=true (it runs in the integrated terminal; then read with read_terminal_output and stop with stop_terminal) — a foreground call is simply killed by the timeout.',
+        ),
       parameters: {
         type: 'object',
         properties: {
@@ -943,7 +964,7 @@ export function createToolRegistry(): Tool[] {
       description:
         'Save an important piece of information to long-term memory. Use it when the user states a ' +
         'preference, makes a decision, or shares something worth remembering for future conversations. ' +
-        'Content should be concise and self-contained. Enabled via Settings → 允许 AI 自动记忆.',
+        pickPrompt('Content should be concise and self-contained. Enabled via Settings → 允许 AI 自动记忆.', 'Content should be concise and self-contained. Enabled via Settings → allow AI auto-memory.'),
       parameters: {
         type: 'object',
         properties: {
@@ -961,12 +982,18 @@ export function createToolRegistry(): Tool[] {
         const scope = args.scope === 'global' ? 'global' : 'project'
         const projectPath = context?.projectPath || undefined
         const content = String(args.content || '').trim()
-        if (!content) return 'Error: 记忆内容不能为空'
+        if (!content) return pickPrompt('Error: 记忆内容不能为空', 'Error: memory content cannot be empty')
         if (scope === 'project' && !projectPath) {
-          return '无法保存项目记忆：当前没有打开项目。请改用全局记忆（scope: "global"）。'
+          return pickPrompt(
+            '无法保存项目记忆：当前没有打开项目。请改用全局记忆（scope: "global"）。',
+            'Cannot save a project memory: no project is open. Use global memory instead (scope: "global").',
+          )
         }
         await useMemoryStore.getState().addMemory(content, scope, scope === 'project' ? projectPath : undefined)
-        return `已保存到${scope === 'global' ? '全局' : '项目'}长期记忆。`
+        return pickPrompt(
+          `已保存到${scope === 'global' ? '全局' : '项目'}长期记忆。`,
+          `Saved to ${scope === 'global' ? 'global' : 'project'} long-term memory.`,
+        )
       },
     },
     {
@@ -979,9 +1006,24 @@ export function createToolRegistry(): Tool[] {
       parameters: {
         type: 'object',
         properties: {
-          name: { type: 'string', description: '子智能体角色名，如 code-reviewer / researcher / refactorer' },
-          description: { type: 'string', description: '为什么需要这个子智能体（简短背景）' },
-          prompt: { type: 'string', description: '交给子智能体的具体、自包含的任务描述' },
+          name: {
+            type: 'string',
+            description: pickPrompt(
+              '子智能体角色名，如 code-reviewer / researcher / refactorer',
+              'Subagent role name, e.g. code-reviewer / researcher / refactorer',
+            ),
+          },
+          description: {
+            type: 'string',
+            description: pickPrompt('为什么需要这个子智能体（简短背景）', 'Why this subagent is needed (short context)'),
+          },
+          prompt: {
+            type: 'string',
+            description: pickPrompt(
+              '交给子智能体的具体、自包含的任务描述',
+              'The concrete, self-contained task description given to the subagent',
+            ),
+          },
         },
         required: ['name', 'prompt'],
       },
@@ -1051,22 +1093,33 @@ export function createToolRegistry(): Tool[] {
           .filter((s) => !kw || s.title.toLowerCase().includes(kw))
         if (peers.length === 0) {
           return kw
-            ? `没有找到标题包含「${args.search}」的其他会话。`
-            : '当前没有其他可用的会话。先新建一个会话，再让对方通过 send_message 联系你。'
+            ? pickPrompt(`没有找到标题包含「${args.search}」的其他会话。`, `No other session has a title containing "${args.search}".`)
+            : pickPrompt(
+                '当前没有其他可用的会话。先新建一个会话，再让对方通过 send_message 联系你。',
+                'There are no other sessions right now. Create a session first, then have it contact you through send_message.',
+              )
         }
         const rows = peers.map((s) => {
           const project = baseName(s.projectPath)
-          const status = runningSessionIds.includes(s.id) ? '运行中' : '空闲'
+          const status = runningSessionIds.includes(s.id)
+            ? pickPrompt('运行中', 'running')
+            : pickPrompt('空闲', 'idle')
           // List-only peers carry messageCount instead of a hydrated body.
           const count = s.messagesLoaded === false ? (s.messageCount ?? 0) : s.messages.length
-          return `| ${s.id} | ${s.title.replace(/\|/g, '\\|')} | ${s.model || '未配置'} | ${project} | ${count} | ${status} |`
+          return `| ${s.id} | ${s.title.replace(/\|/g, '\\|')} | ${s.model || pickPrompt('未配置', 'not configured')} | ${project} | ${count} | ${status} |`
         })
         return (
-          `发现 ${peers.length} 个会话（同进程内可直接互通）：\n\n` +
-          '| 会话ID | 标题 | 模型 | 项目 | 消息数 | 状态 |\n' +
+          pickPrompt(
+            `发现 ${peers.length} 个会话（同进程内可直接互通）：\n\n`,
+            `Found ${peers.length} sessions (reachable directly within this process):\n\n`,
+          ) +
+          pickPrompt('| 会话ID | 标题 | 模型 | 项目 | 消息数 | 状态 |\n', '| Session ID | Title | Model | Project | Messages | Status |\n') +
           '|---|---|---|---|---|---|\n' +
           rows.join('\n') +
-          '\n\n调用 send_message 时传入 targetSessionId（推荐）或 targetTitle。'
+          pickPrompt(
+            '\n\n调用 send_message 时传入 targetSessionId（推荐）或 targetTitle。',
+            '\n\nPass targetSessionId (recommended) or targetTitle when calling send_message.',
+          )
         )
       },
     },
@@ -1081,9 +1134,21 @@ export function createToolRegistry(): Tool[] {
       parameters: {
         type: 'object',
         properties: {
-          targetSessionId: { type: 'string', description: '目标会话 ID（来自 list_agents）' },
-          targetTitle: { type: 'string', description: '或按标题精确匹配目标会话（targetSessionId 优先）' },
-          message: { type: 'string', description: '要发送的纯文本消息内容' },
+          targetSessionId: {
+            type: 'string',
+            description: pickPrompt('目标会话 ID（来自 list_agents）', 'Target session ID (from list_agents)'),
+          },
+          targetTitle: {
+            type: 'string',
+            description: pickPrompt(
+              '或按标题精确匹配目标会话（targetSessionId 优先）',
+              'Or match the target session by exact title (targetSessionId wins)',
+            ),
+          },
+          message: {
+            type: 'string',
+            description: pickPrompt('要发送的纯文本消息内容', 'The plain-text message to send'),
+          },
         },
         required: ['message'],
       },
@@ -1095,7 +1160,7 @@ export function createToolRegistry(): Tool[] {
         const sender = sessions.find((s) => s.id === selfId)
 
         const message = String(args.message || '').trim()
-        if (!message) return 'Error: 消息内容不能为空'
+        if (!message) return pickPrompt('Error: 消息内容不能为空', 'Error: the message cannot be empty')
 
         let targetId = String(args.targetSessionId || '')
         if (!targetId && args.targetTitle) {
@@ -1103,24 +1168,33 @@ export function createToolRegistry(): Tool[] {
           targetId = byTitle?.id || ''
         }
         if (!targetId) {
-          return 'Error: 找不到目标会话。请先调用 list_agents 获取会话 ID，再传入 targetSessionId 或 targetTitle。'
+          return pickPrompt(
+            'Error: 找不到目标会话。请先调用 list_agents 获取会话 ID，再传入 targetSessionId 或 targetTitle。',
+            'Error: target session not found. Call list_agents to get a session ID, then pass targetSessionId or targetTitle.',
+          )
         }
         if (targetId === selfId) {
-          return 'Error: 不能给自己发消息，请选择其他会话。'
+          return pickPrompt('Error: 不能给自己发消息，请选择其他会话。', 'Error: you cannot message yourself; pick another session.')
         }
         const target = sessions.find((s) => s.id === targetId)
         if (!target) {
-          return `Error: 目标会话 ${targetId} 不存在（可能已被删除）。请重新调用 list_agents 确认。`
+          return pickPrompt(
+            `Error: 目标会话 ${targetId} 不存在（可能已被删除）。请重新调用 list_agents 确认。`,
+            `Error: target session ${targetId} does not exist (it may have been deleted). Call list_agents again to confirm.`,
+          )
         }
 
         const policy = useEditorStore.getState().preferences.crossSessionInbound || 'accept'
         if (policy === 'refuse') {
-          return `Error: 会话「${target.title}」已设置为拒绝接收会话间消息（crossSessionInbound: refuse），消息未发送。`
+          return pickPrompt(
+            `Error: 会话「${target.title}」已设置为拒绝接收会话间消息（crossSessionInbound: refuse），消息未发送。`,
+            `Error: session "${target.title}" has opted out of inter-session messages (crossSessionInbound: refuse); nothing was sent.`,
+          )
         }
 
-        const senderTitle = sender?.title || '未知会话'
+        const senderTitle = sender?.title || pickPrompt('未知会话', 'unknown session')
         const status = useChatStore.getState().receiveInboundMessage(senderTitle, targetId, message, policy === 'hold')
-        return `已发送给会话「${target.title}」。${status}`
+        return pickPrompt(`已发送给会话「${target.title}」。${status}`, `Sent to session "${target.title}". ${status}`)
       },
     },
 
@@ -1137,9 +1211,24 @@ export function createToolRegistry(): Tool[] {
       parameters: {
         type: 'object',
         properties: {
-          targetSessionId: { type: 'string', description: '目标会话 ID（来自 list_agents / search_sessions，支持唯一前缀）' },
-          targetTitle: { type: 'string', description: '或按标题匹配目标会话（targetSessionId 优先）' },
-          maxMessages: { type: 'number', description: '最多读取的最近消息条数（默认 20，最大 50）' },
+          targetSessionId: {
+            type: 'string',
+            description: pickPrompt(
+              '目标会话 ID（来自 list_agents / search_sessions，支持唯一前缀）',
+              'Target session ID (from list_agents / search_sessions; a unique prefix is accepted)',
+            ),
+          },
+          targetTitle: {
+            type: 'string',
+            description: pickPrompt(
+              '或按标题匹配目标会话（targetSessionId 优先）',
+              'Or match the target session by title (targetSessionId wins)',
+            ),
+          },
+          maxMessages: {
+            type: 'number',
+            description: pickPrompt('最多读取的最近消息条数（默认 20，最大 50）', 'Max recent messages to read (default 20, max 50)'),
+          },
         },
         required: [],
       },
@@ -1154,13 +1243,18 @@ export function createToolRegistry(): Tool[] {
           String(args.targetTitle || '').trim(),
         )
         if (!target) {
-          return 'Error: 找不到目标会话。请先调用 list_agents 查看会话列表，或调用 search_sessions 按内容查找。'
+          return pickPrompt(
+            'Error: 找不到目标会话。请先调用 list_agents 查看会话列表，或调用 search_sessions 按内容查找。',
+            'Error: target session not found. Call list_agents to see the sessions, or search_sessions to find one by content.',
+          )
         }
         // The list keeps bodies unloaded until a session is activated; a tool
         // read must hydrate it before formatting the transcript.
         await useChatStore.getState().loadSessionMessages(target.id)
         const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id) || target
-        const selfNote = target.id === context?.sessionId ? '（这是当前会话）' : ''
+        const selfNote = target.id === context?.sessionId
+          ? pickPrompt('（这是当前会话）', '(this is the current session)')
+          : ''
         return formatSessionTranscript(fresh, maxMessages) + selfNote
       },
     },
@@ -1173,8 +1267,14 @@ export function createToolRegistry(): Tool[] {
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: '要搜索的关键词（消息内容）' },
-          limit: { type: 'number', description: '最多返回的会话数（默认 5，最大 10）' },
+          query: {
+            type: 'string',
+            description: pickPrompt('要搜索的关键词（消息内容）', 'Keyword to search for (message content)'),
+          },
+          limit: {
+            type: 'number',
+            description: pickPrompt('最多返回的会话数（默认 5，最大 10）', 'Max sessions to return (default 5, max 10)'),
+          },
         },
         required: ['query'],
       },
@@ -1185,9 +1285,17 @@ export function createToolRegistry(): Tool[] {
         await useChatStore.getState().loadAllSessionMessages()
         const { sessions } = useChatStore.getState()
         const hits = searchSessionsForQuery(sessions, String(args.query || ''), Number(args.limit) || 5)
-        if (hits.length === 0) return `没有会话包含 "${String(args.query || '').trim()}"`
+        if (hits.length === 0) {
+          return pickPrompt(
+            `没有会话包含 "${String(args.query || '').trim()}"`,
+            `No session contains "${String(args.query || '').trim()}"`,
+          )
+        }
         return hits
-          .map((h) => `- 「${h.title}」(${h.sessionId})\n  [${h.role}] ${h.snippet}`)
+          .map((h) => pickPrompt(
+            `- 「${h.title}」(${h.sessionId})\n  [${h.role}] ${h.snippet}`,
+            `- "${h.title}" (${h.sessionId})\n  [${h.role}] ${h.snippet}`,
+          ))
           .join('\n\n')
       },
     },
@@ -1204,10 +1312,34 @@ export function createToolRegistry(): Tool[] {
       parameters: {
         type: 'object',
         properties: {
-          targetSessionId: { type: 'string', description: '目标会话 ID（来自 list_agents / search_sessions，支持唯一前缀）' },
-          targetTitle: { type: 'string', description: '或按标题匹配目标会话（targetSessionId 优先）' },
-          allSessions: { type: 'boolean', description: 'true = 列出所有会话的文件变更（按会话时间倒序，默认 10 个会话）' },
-          maxSessions: { type: 'number', description: 'allSessions 时最多返回的会话数（默认 10，最大 20）' },
+          targetSessionId: {
+            type: 'string',
+            description: pickPrompt(
+              '目标会话 ID（来自 list_agents / search_sessions，支持唯一前缀）',
+              'Target session ID (from list_agents / search_sessions; a unique prefix is accepted)',
+            ),
+          },
+          targetTitle: {
+            type: 'string',
+            description: pickPrompt(
+              '或按标题匹配目标会话（targetSessionId 优先）',
+              'Or match the target session by title (targetSessionId wins)',
+            ),
+          },
+          allSessions: {
+            type: 'boolean',
+            description: pickPrompt(
+              'true = 列出所有会话的文件变更（按会话时间倒序，默认 10 个会话）',
+              'true = list file changes across all sessions (newest session first, 10 sessions by default)',
+            ),
+          },
+          maxSessions: {
+            type: 'number',
+            description: pickPrompt(
+              'allSessions 时最多返回的会话数（默认 10，最大 20）',
+              'Max sessions returned with allSessions (default 10, max 20)',
+            ),
+          },
         },
         required: [],
       },
@@ -1224,7 +1356,9 @@ export function createToolRegistry(): Tool[] {
           const maxSessions = Math.min(Math.max(Number(args.maxSessions) || 10, 1), 20)
           groups = groupFileChangesBySession(sessions, { excludeClaw: true, excludeArchived: true })
             .slice(0, maxSessions)
-          if (groups.length === 0) return '所有会话都没有文件变更记录。'
+          if (groups.length === 0) {
+            return pickPrompt('所有会话都没有文件变更记录。', 'No session has any file-change records.')
+          }
         } else {
           const { sessions } = useChatStore.getState()
           const wantsTarget = Boolean(args.targetSessionId || args.targetTitle)
@@ -1237,14 +1371,23 @@ export function createToolRegistry(): Tool[] {
             : sessions.find((s) => s.id === context?.sessionId)
           if (!target) {
             return wantsTarget
-              ? 'Error: 找不到目标会话。请先调用 list_agents 查看会话列表，或调用 search_sessions 按内容查找。'
-              : 'Error: 当前没有激活会话，无法确定要查询的变更历史。'
+              ? pickPrompt(
+                  'Error: 找不到目标会话。请先调用 list_agents 查看会话列表，或调用 search_sessions 按内容查找。',
+                  'Error: target session not found. Call list_agents to see the sessions, or search_sessions to find one by content.',
+                )
+              : pickPrompt(
+                  'Error: 当前没有激活会话，无法确定要查询的变更历史。',
+                  'Error: there is no active session, so the change history to query is unknown.',
+                )
           }
           await useChatStore.getState().loadSessionMessages(target.id)
           const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id) || target
           groups = groupFileChangesBySession([fresh])
           if (groups.length === 0) {
-            return `会话「${target.title}」没有文件变更记录（没有通过 write_file / edit_file / multi_edit_file / delete_file / create_directory 改动过文件）。`
+            return pickPrompt(
+              `会话「${target.title}」没有文件变更记录（没有通过 write_file / edit_file / multi_edit_file / delete_file / create_directory 改动过文件）。`,
+              `Session "${target.title}" has no file-change records (nothing was changed through write_file / edit_file / multi_edit_file / delete_file / create_directory).`,
+            )
           }
         }
 
@@ -1373,7 +1516,10 @@ export function createToolRegistry(): Tool[] {
         // 模型需要细节时可以用 path 限定范围。
         const MAX_DIFF_CHARS = 120 * 1024
         if (out.length > MAX_DIFF_CHARS) {
-          out = out.slice(0, MAX_DIFF_CHARS) + `\n...(diff 过长已截断，共 ${out.length} 字符；请用 path 参数限定范围)`
+          out = out.slice(0, MAX_DIFF_CHARS) + pickPrompt(
+          `\n...(diff 过长已截断，共 ${out.length} 字符；请用 path 参数限定范围)`,
+          `\n...(diff truncated at ${out.length} characters; narrow it with the path parameter)`,
+        )
         }
         return out
       },
@@ -1418,8 +1564,11 @@ export function createToolRegistry(): Tool[] {
         'Stage changes (git add). With a path, stage only that repo-relative file/dir; ' +
         'without one, stage everything including new/deleted files (git add -A). ' +
         'Reversible via git reset, so no approval is required. ' +
-        '按功能拆分提交时：先 git_status 看改动，再对每个功能涉及的路径逐个 git_add，' +
-        '确认无误后 git_commit；不要用 run_command 绕过，不要写脚本。',
+        pickPrompt(
+          '按功能拆分提交时：先 git_status 看改动，再对每个功能涉及的路径逐个 git_add，' +
+            '确认无误后 git_commit；不要用 run_command 绕过，不要写脚本。',
+          'When splitting commits by feature: inspect the changes with git_status first, then git_add the paths of each feature one by one and git_commit once confirmed; do not bypass this with run_command or hand-written scripts.',
+        ),
       parameters: {
         type: 'object',
         properties: {
@@ -1442,12 +1591,21 @@ export function createToolRegistry(): Tool[] {
       description:
         'Commit the staged changes (dangerous: writes to git history — requires approval). ' +
         'Pass all=true to stage everything first (git add -A) before committing. ' +
-        'Commit message 遵循仓库风格（feat:/fix:/refactor:/docs:/chore: 前缀 + 中文或英文描述），' +
-        '只描述该提交涉及的功能，不要混入无关改动。',
+        pickPrompt(
+          'Commit message 遵循仓库风格（feat:/fix:/refactor:/docs:/chore: 前缀 + 中文或英文描述），' +
+            '只描述该提交涉及的功能，不要混入无关改动。',
+          'The commit message follows the repository style (feat:/fix:/refactor:/docs:/chore: prefix + a Chinese or English description) and describes only the feature in this commit — do not mix in unrelated changes.',
+        ),
       parameters: {
         type: 'object',
         properties: {
-          message: { type: 'string', description: 'Commit message, 遵循仓库风格（feat:/fix:/refactor: 前缀）' },
+          message: {
+            type: 'string',
+            description: pickPrompt(
+              'Commit message, 遵循仓库风格（feat:/fix:/refactor: 前缀）',
+              'Commit message following the repository style (feat:/fix:/refactor: prefix)',
+            ),
+          },
           all: { type: 'boolean', description: 'Stage all changes first before committing' },
         },
         required: ['message'],
@@ -1457,7 +1615,7 @@ export function createToolRegistry(): Tool[] {
       execute: async (args, context) => {
         const { runGit } = await import('@/services/tools/helpers')
         const message = String(args.message || '').trim()
-        if (!message) return 'Error: git_commit 需要 message 参数'
+        if (!message) return pickPrompt('Error: git_commit 需要 message 参数', 'Error: git_commit requires a message parameter')
         if (args.all) {
           const add = await runGit(['add', '-A'], context?.projectPath)
           if (add.startsWith('Error:')) return add
@@ -1501,26 +1659,46 @@ export function createToolRegistry(): Tool[] {
     {
       name: 'git_split_commit',
       description:
-        '按功能分组提交（危险：写 git 历史 — 需要审批）。给定若干组 {message, files}，' +
-        '依次对每组 git add 指定文件并 commit。适合「按功能拆分提交」任务：先用 git_status + ' +
-        'git_diff 看清改动，再一次性把分组方案交给本工具执行，避免逐个 add/commit 的轮次开销，' +
-        '也避免手写脚本。规则：每个文件只能属于一个分组；files 用 repo 相对路径；' +
-        'commit message 遵循仓库风格（feat:/fix:/refactor: 前缀）。某组 add 或 commit 失败会立即停止，' +
-        '前面已提交的分组保留（可用 git reset 撤销）。',
+        pickPrompt(
+          '按功能分组提交（危险：写 git 历史 — 需要审批）。给定若干组 {message, files}，' +
+            '依次对每组 git add 指定文件并 commit。适合「按功能拆分提交」任务：先用 git_status + ' +
+            'git_diff 看清改动，再一次性把分组方案交给本工具执行，避免逐个 add/commit 的轮次开销，' +
+            '也避免手写脚本。规则：每个文件只能属于一个分组；files 用 repo 相对路径；' +
+            'commit message 遵循仓库风格（feat:/fix:/refactor: 前缀）。某组 add 或 commit 失败会立即停止，' +
+            '前面已提交的分组保留（可用 git reset 撤销）。',
+          'Commit in feature groups (dangerous: writes git history — requires approval). Given several {message, files} groups, ' +
+            'run git add for each group\'s files then commit, in order. Built for "split commits by feature": first use git_status + ' +
+            'git_diff to see the changes, then hand the whole grouping to this tool in one call, avoiding per-add/commit round trips ' +
+            'and hand-written scripts. Rules: each file belongs to exactly one group; files are repo-relative paths; ' +
+            'commit messages follow the repository style (feat:/fix:/refactor: prefix). A failed add or commit stops immediately; ' +
+            'groups already committed are kept (undo with git reset).',
+        ),
       parameters: {
         type: 'object',
         properties: {
           groups: {
             type: 'array',
-            description: '按功能划分的提交分组，按提交顺序排列；每个文件只能属于一个分组',
+            description: pickPrompt(
+              '按功能划分的提交分组，按提交顺序排列；每个文件只能属于一个分组',
+              'Commit groups split by feature, in commit order; each file may belong to only one group',
+            ),
             items: {
               type: 'object',
               properties: {
-                message: { type: 'string', description: '该功能的 commit message（feat:/fix:/refactor: 前缀）' },
+                message: {
+                  type: 'string',
+                  description: pickPrompt(
+                    '该功能的 commit message（feat:/fix:/refactor: 前缀）',
+                    'Commit message for this feature (feat:/fix:/refactor: prefix)',
+                  ),
+                },
                 files: {
                   type: 'array',
                   items: { type: 'string' },
-                  description: '该功能涉及的 repo 相对路径（文件或目录）；留空则该组暂存全部剩余改动（谨慎）',
+                  description: pickPrompt(
+                    '该功能涉及的 repo 相对路径（文件或目录）；留空则该组暂存全部剩余改动（谨慎）',
+                    'Repo-relative paths (files or directories) for this feature; leave empty to stage all remaining changes (use with care)',
+                  ),
                 },
               },
               required: ['message'],
@@ -1535,27 +1713,41 @@ export function createToolRegistry(): Tool[] {
       execute: async (args, context) => {
         const { runGit } = await import('@/services/tools/helpers')
         const groups: Array<{ message?: string; files?: string[] }> = Array.isArray(args.groups) ? args.groups : []
-        if (groups.length === 0) return 'Error: git_split_commit 需要 groups 参数'
+        if (groups.length === 0) {
+          return pickPrompt('Error: git_split_commit 需要 groups 参数', 'Error: git_split_commit requires a groups parameter')
+        }
         const lines: string[] = []
         for (const g of groups) {
           const message = String(g.message || '').trim()
           if (!message) {
-            return `Error: 第 ${lines.length + 1} 组缺少 commit message（前面 ${lines.length} 组已提交，可用 git reset 撤销后重试）`
+            return pickPrompt(
+              `Error: 第 ${lines.length + 1} 组缺少 commit message（前面 ${lines.length} 组已提交，可用 git reset 撤销后重试）`,
+              `Error: group ${lines.length + 1} has no commit message (the previous ${lines.length} groups were committed; undo with git reset and retry)`,
+            )
           }
           const files = Array.isArray(g.files) ? g.files.map((f) => String(f)).filter(Boolean) : []
           const addArgs = files.length > 0 ? ['add', '--', ...files] : ['add', '-A']
           const add = await runGit(addArgs, context?.projectPath)
           if (add.startsWith('Error:')) {
-            return `Error: 第 ${lines.length + 1} 组 add 失败：${add}\n（前面 ${lines.length} 组已提交）`
+            return pickPrompt(
+              `Error: 第 ${lines.length + 1} 组 add 失败：${add}\n（前面 ${lines.length} 组已提交）`,
+              `Error: git add failed for group ${lines.length + 1}: ${add}\n(the previous ${lines.length} groups were committed)`,
+            )
           }
           const commit = await runGit(['commit', '-m', message], context?.projectPath)
           if (commit.startsWith('Error:')) {
-            return `Error: 第 ${lines.length + 1} 组 commit 失败：${commit}\n（前面 ${lines.length} 组已提交；若为"nothing to commit"多半是该组文件已在之前分组提交过）`
+            return pickPrompt(
+              `Error: 第 ${lines.length + 1} 组 commit 失败：${commit}\n（前面 ${lines.length} 组已提交；若为"nothing to commit"多半是该组文件已在之前分组提交过）`,
+              `Error: commit failed for group ${lines.length + 1}: ${commit}\n(the previous ${lines.length} groups were committed; "nothing to commit" usually means these files were already committed in an earlier group)`,
+            )
           }
           const summary = commit.split('\n').slice(0, 3).join('\n  ')
           lines.push(`[${lines.length + 1}] ${message}\n  ${summary}`)
         }
-        return `已按功能提交 ${lines.length} 组：\n${lines.join('\n')}`
+        return pickPrompt(
+          `已按功能提交 ${lines.length} 组：\n${lines.join('\n')}`,
+          `Committed ${lines.length} feature groups:\n${lines.join('\n')}`,
+        )
       },
       timeoutMs: 120_000,
     },
@@ -1668,7 +1860,7 @@ export function createToolRegistry(): Tool[] {
       // 办公室窗口未打开时返回明确提示（快照为 null）。
       name: 'office_status',
       description:
-        'Observe the one-person company (一人公司) office: companies (director sessions), their running status, ' +
+        'Observe the one-person company office: companies (director sessions), their running status, ' +
         'workers and recent activities. Returns a text summary of the latest office snapshot. ' +
         'Returns a clear message when the office window is not open.',
       parameters: { type: 'object', properties: {}, required: [] },
@@ -1683,8 +1875,8 @@ export function createToolRegistry(): Tool[] {
       // 用户批准后才真正注入总监会话——本工具返回后不立即生效。
       name: 'office_instruct',
       description:
-        'Give an instruction to the one-person company director (总监). The instruction is first shown to the ' +
-        'IM user for approval and only injected into the director session after they reply 批准 (approve). ' +
+        'Give an instruction to the one-person company director. The instruction is first shown to the ' +
+        'IM user for approval and only injected into the director session after they approve it. ' +
         'Use this when the user asks you to make the office company do something (e.g. deploy, review, build).',
       parameters: {
         type: 'object',

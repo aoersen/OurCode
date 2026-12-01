@@ -22,6 +22,7 @@ export type SettingsTabKey =
   | 'skills'
   | 'mcp'
   | 'claw'
+  | 'simulation'
 
 export interface SettingsTabItem {
   key: SettingsTabKey

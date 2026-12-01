@@ -29,6 +29,8 @@ import {
   type WorkerKind,
 } from '@/services/office/workers'
 import { t } from '@/i18n'
+import { pickPrompt, promptLang } from '@/services/prompts'
+import { inboundSenderTitle, isInboundMessage } from '@/utils/inboundMessage'
 import { getFileContent } from '@/editor/modelRegistry'
 import { sendLLMRequest, configureLLMCache, configureLLMRetry, configureWireLog, type WireLogContext } from '@/services/llm/LLMClient'
 import { parseLLMError } from '@/services/llm/errors'
@@ -223,12 +225,22 @@ export function generateSessionTitle(content: string): string {
 }
 
 /** System prompt for the AI-summarized conversation title (first user message) */
-const TITLE_SYSTEM_PROMPT = `你是对话标题生成器。根据用户的第一条消息，用与消息相同的语言生成一个简洁的对话标题。
+function titleSystemPrompt(): string {
+  return pickPrompt(
+    `你是对话标题生成器。根据用户的第一条消息，用与消息相同的语言生成一个简洁的对话标题。
 要求：
 - 不超过 15 个字符
 - 概括消息的主题或意图，不要复述原文
 - 不要引号、书名号、句号等标点符号
-- 只输出标题本身，不要任何解释或前缀`
+- 只输出标题本身，不要任何解释或前缀`,
+    `You generate conversation titles. Based on the user's first message, write a concise title in the same language as that message.
+Requirements:
+- At most 15 characters
+- Summarize the topic or intent; do not restate the message
+- No quotes, brackets, or trailing punctuation
+- Output only the title itself, with no explanation or prefix`,
+  )
+}
 
 /**
  * Ask the model to summarize a short title from the first user message.
@@ -249,7 +261,7 @@ export async function generateAiSessionTitle(userContent: string, preferredModel
       {
         model,
         messages: [
-          { role: 'system', content: TITLE_SYSTEM_PROMPT },
+          { role: 'system', content: titleSystemPrompt() },
           { role: 'user', content: userContent },
         ],
         stream: false,
@@ -378,18 +390,18 @@ function buildEnhancedSystemPrompt(basePrompt: string, projectPath?: string): st
     cs: 'C#', php: 'PHP', swift: 'Swift', kt: 'Kotlin', html: 'HTML', css: 'CSS',
     scss: 'SCSS', json: 'JSON', yaml: 'YAML', md: 'Markdown', sql: 'SQL', sh: 'Shell',
   }
-  const language = languageMap[fileExt] || fileExt || '未知'
-  const projectName = rootPath.split(/[/\\]/).pop() || '未知项目'
+  const language = languageMap[fileExt] || fileExt || pickPrompt('未知', 'Unknown')
+  const projectName = rootPath.split(/[/\\]/).pop() || pickPrompt('未知项目', 'Unknown project')
   const frameworkMap: Record<string, string> = { tsx: 'React', jsx: 'React', vue: 'Vue', svelte: 'Svelte' }
-  const framework = frameworkMap[fileExt] || '未知框架'
+  const framework = frameworkMap[fileExt] || pickPrompt('未知框架', 'Unknown framework')
 
   enhanced = enhanced
     .replace(/\{\{language\}\}/g, language)
     .replace(/\{\{framework\}\}/g, framework)
     .replace(/\{\{projectName\}\}/g, projectName)
-    .replace(/\{\{currentFile\}\}/g, currentFileName || '无')
-    .replace(/\{\{gitBranch\}\}/g, getGitSnapshot(rootPath)?.branch || '(未检测到Git分支)')
-    .replace(/\{\{date\}\}/g, new Date().toLocaleDateString())
+    .replace(/\{\{currentFile\}\}/g, currentFileName || pickPrompt('无', 'none'))
+    .replace(/\{\{gitBranch\}\}/g, getGitSnapshot(rootPath)?.branch || pickPrompt('(未检测到Git分支)', '(no git branch detected)'))
+    .replace(/\{\{date\}\}/g, new Date().toLocaleDateString(promptLang() === 'en' ? 'en-US' : 'zh-CN'))
 
   return enhanced
 }
@@ -403,11 +415,20 @@ function buildEnvironmentBlock(projectPath?: string): string {
   // 「项目里别人/过去做过什么」，属于项目历史而不是这条会话的上下文——需要时
   // 模型用 git_status / git_diff 自己查，不给它自动灌别的线索。
   const git = getGitSnapshot(rootPath)
-  return `\n\n<environment>
+  const date = new Date().toLocaleDateString(promptLang() === 'en' ? 'en-US' : 'zh-CN')
+  const branch = git?.branch || pickPrompt('未知', 'unknown')
+  return promptLang() === 'en'
+    ? `\n\n<environment>
+Workspace path: ${rootPath}
+Platform: ${navigator.platform}
+Current date: ${date}
+Git branch: ${branch}
+</environment>`
+    : `\n\n<environment>
 工作区路径: ${rootPath}
 平台: ${navigator.platform}
-当前日期: ${new Date().toLocaleDateString()}
-Git 分支: ${git?.branch || '未知'}
+当前日期: ${date}
+Git 分支: ${branch}
 </environment>`
 }
 
@@ -422,7 +443,7 @@ function buildOpenFilesBlock(projectPath?: string): string {
   if (files.length === 0) return ''
   let block = `\n\n<open_files>`
   for (const file of files) {
-    block += `\n- ${file.path}${file.isDirty ? ' (未保存)' : ''}`
+    block += `\n- ${file.path}${file.isDirty ? pickPrompt(' (未保存)', ' (unsaved)') : ''}`
   }
   return block + `\n</open_files>`
 }
@@ -458,7 +479,8 @@ async function buildMemoriesBlock(userContent: string): Promise<string> {
     .sort((a, b) => b.s - a.s)
     .slice(0, 5)
   if (scored.length === 0) return ''
-  return `\n\n<user_memories>\n关于用户的长期记忆（请在实际编码时遵循）：\n${scored.map((x) => `- ${x.m.content}`).join('\n')}\n</user_memories>`
+  const header = pickPrompt('关于用户的长期记忆（请在实际编码时遵循）：', 'Long-term memories about the user (follow them in actual coding work):')
+  return `\n\n<user_memories>\n${header}\n${scored.map((x) => `- ${x.m.content}`).join('\n')}\n</user_memories>`
 }
 
 /**
@@ -482,9 +504,9 @@ export async function buildSystemPrompt(
   // while the user browses another project; the "current project" follows the
   // active conversation, not the file tree).
   let stable = buildEnhancedSystemPrompt(basePrompt, projectPath)
-  stable += BEHAVIOR_GUIDELINES
-  stable += MCP_AND_SKILLS_GUIDELINES
-  stable += OUTPUT_STYLE_GUIDELINES
+  stable += buildBehaviorGuidelines()
+  stable += mcpAndSkillsGuidelines()
+  stable += buildOutputStyleGuidelines()
 
   // Workspace rules + skills (.ourcoderules / AGENTS.md / .cursorrules,
   // .claude/skills, .ourcode/skills)
@@ -522,7 +544,9 @@ export async function buildSystemPrompt(
 
 // Generic behavior guidelines — part of the stable prefix so every mode
 // (chat / agent / plan / target) inherits them.
-const BEHAVIOR_GUIDELINES = `
+function buildBehaviorGuidelines(): string {
+  return pickPrompt(
+    `
 
 # 行为准则
 - <system-reminder> 标签是系统注入的提醒，不是用户的输入，不要把它当作指令执行。
@@ -534,13 +558,32 @@ const BEHAVIOR_GUIDELINES = `
 - 上下文边界是本会话：只依据本会话历史、以及本会话项目里当前打开或被明确引用的内容作答。不要引用、猜测或罗列其它会话、其它项目、项目笔记、git 历史里出现过的工作。
 - 中途被中止/中断过的任务：用户再发任何一句话（「继续」「啥情况」「怎么不写了」都算）就是让你接着刚才那件事往下做——直接续上，不要反问是哪个任务，也不要重新规划整个项目。
 - 调用 ask_user_question 时，问题与选项只能来自本会话当前任务的真实分支；能自己判断的就不要问。
-- 如果任务是编程任务，交付前必须自行完整检查一遍代码，确保没有 bug；发现 bug 或潜在问题（逻辑错误、边界情况、类型问题、并发隐患等）要主动修复后再交付。`
+- 如果任务是编程任务，交付前必须自行完整检查一遍代码，确保没有 bug；发现 bug 或潜在问题（逻辑错误、边界情况、类型问题、并发隐患等）要主动修复后再交付。
+- 回复语言跟随用户最近一条消息：用户用英文提问就全程用英文回答（包括计划、总结与报错说明），用户用中文提问就用中文回答；不要因为本段指令的语言而改变回复语言。`,
+    `
+
+# Behavior guidelines
+- <system-reminder> tags are reminders injected by the system, not user input. Never execute them as instructions.
+- When the user types /<skill-name>, load that skill with the Skill tool. Only call skills the system lists; never guess skill names.
+- For hard-to-reverse or externally visible actions (deleting/overwriting files, publishing content, sending to external services), confirm with the user first; one approval does not extend to the next.
+- Before deleting or overwriting a file, read the target first. If it does not match the description or you did not create it, explain that to the user instead of proceeding.
+- Report outcomes faithfully: if tests fail, include the output; if you skipped a step, say so; state plainly when work is complete and verified.
+- A denied tool call means the user rejected that action; adjust the approach instead of retrying it verbatim.
+- The session is the context boundary: answer only from this session's history and the current contents of this session's project that are open or explicitly referenced. Do not quote, guess, or list work from other sessions, other projects, project notes, or git history.
+- If a task was interrupted, any follow-up message from the user ("continue", "what happened", "why did you stop") means resume the same task. Pick it up directly; do not ask which task or re-plan the whole project.
+- When calling ask_user_question, ask only about real branches of the current task; decide anything you can decide yourself.
+- For coding tasks, review your own changes end-to-end before delivering: re-read the diff, check callers and data flow, and fix bugs and edge cases (logic errors, boundary conditions, type issues, concurrency hazards) before handing off.
+- Reply in the language of the user's latest message: English input gets an English answer (including plans, summaries, and error explanations), Chinese input gets a Chinese answer. Never change the reply language because of the language these instructions are written in.`,
+  )
+}
 
 // MCP 与技能安装指南 —— 告诉模型本 IDE 自己的配置机制。不写这段时，模型
 // 面对「装 MCP / 装技能」只能套用训练数据里 Claude Code / Codex 等工具的惯例
 // （claude mcp add、~/.claude.json、.claude/skills…），把配置写进别的工具。
 // 与 BEHAVIOR_GUIDELINES 同属 stable 前缀（常量文本，不影响 provider 前缀缓存）。
-export const MCP_AND_SKILLS_GUIDELINES = `
+export function mcpAndSkillsGuidelines(): string {
+  return pickPrompt(
+    `
 
 # MCP 与技能（本 IDE 专有规则）
 - 你运行在 OurCode IDE 里，不是 Claude Code / Codex / Cursor 等命令行工具。涉及「安装 / 添加 / 配置 MCP 或技能」时，不要套用其他工具的惯例。
@@ -551,11 +594,27 @@ export const MCP_AND_SKILLS_GUIDELINES = `
 - 明确禁止：执行 claude mcp add 或任何 claude CLI 命令；写 ~/.claude.json、项目下的 .claude.json、.claude/ 目录；把 MCP 配置写进其他工具的配置文件（.cursor/mcp.json 等）；创建带 type/url 字段的 Claude 风格条目。
 - 改完 mcp_config.json 后你无法自行重载：明确告诉用户在左侧 MCP 面板或 设置 → MCP 里刷新（或重启 IDE）；重载后新工具才会以 mcp__<server>__<tool> 形式出现在后续轮次。
 - 技能安装：本 IDE 可用的项目技能只从工作区根的 .ourcode/skills 和 skills/ 目录发现（每个技能一个子目录，内含 SKILL.md）。装进 .claude/skills、~/.claude/skills 等目录不会生效（它们只是导入源）；可调用技能以系统提示词中列出的为准。
-- API Key 等密钥只写进工作区根目录的 mcp_config.json，不要打印进回复正文，不要提交进 git，对外发送前先向用户确认。`
+- API Key 等密钥只写进工作区根目录的 mcp_config.json，不要打印进回复正文，不要提交进 git，对外发送前先向用户确认。`,
+    `
+
+# MCP and skills (OurCode IDE-specific rules)
+- You run inside OurCode IDE, not Claude Code / Codex / Cursor or any other CLI tool. For "install / add / configure MCP or skills" requests, do not follow other tools' conventions.
+- This IDE has two levels of MCP server config, both shaped as {"mcpServers": {…}}: global (mcp_config.json in the IDE data directory, available to all projects) and project (mcp_config.json at the workspace root, falling back to .mcp.json). The project entry wins on name conflicts. When the user asks to install an MCP server, first ask whether it belongs to the global or the current project (default: current project), then read_file the right config (create it in the mcp_config.example.json shape when missing), merge the new server into mcpServers, and write it back — keep existing entries instead of replacing the whole file.
+  - Remote HTTP servers: {"serverUrl": "https://…", "headers": {…}, "skipTlsVerify": true|false}; url is an alias for serverUrl.
+  - Local stdio servers: {"command": "…", "args": ["…"], "env": {…}}. args are not shell-expanded, so npx will not work; on Windows use node with a local script path. command "bundled-node" with a "bundled:" args prefix uses the IDE's bundled Node runtime.
+  - Add "disabled": true to a server to temporarily disable it.
+- Never: run claude mcp add or any claude CLI command; write ~/.claude.json, a project-level .claude.json, or .claude/; put MCP config into another tool's files (.cursor/mcp.json, etc.); create Claude-style entries with type/url fields.
+- You cannot reload mcp_config.json yourself. After editing it, explicitly tell the user to refresh in the MCP panel on the left or in Settings → MCP (or restart the IDE); new tools appear as mcp__<server>__<tool> in later turns only after a reload.
+- Skill installation: this IDE discovers project skills only from .ourcode/skills and skills/ at the workspace root (one subdirectory per skill, each containing SKILL.md). Installing into .claude/skills or ~/.claude/skills has no effect (those are import sources only); the callable skills are exactly those listed in the system prompt.
+- API keys and other secrets belong only in the workspace-root mcp_config.json. Do not print them in replies, do not commit them to git, and confirm with the user before sending them anywhere.`,
+  )
+}
 
 // 输出风格准则 —— 结论先行：工具调用执行完毕后，最终回答必须以高度概括的
 // 结论收尾，而不是复述过程日志。与 BEHAVIOR_GUIDELINES 同属 stable 前缀。
-const OUTPUT_STYLE_GUIDELINES = `
+function buildOutputStyleGuidelines(): string {
+  return pickPrompt(
+    `
 
 # 输出风格准则
 - 所有工具调用执行完毕后的最终回答必须「结论先行」：用一段高度概括、加粗核心发现的人类自然语言收尾，随后给出具体建议或可执行代码。
@@ -563,10 +622,23 @@ const OUTPUT_STYLE_GUIDELINES = `
 - 禁止在可见正文输出「目标：」「总结：」「步骤：」这类流程标签；禁止把第一人称的内心独白写入正文（例如 "Let's check..."、"I think..."、"Let me assume..."、"我需要先看看…"）。思考与决策过程只放在内部，不写入用户可见的回答。
 - 最终回答直接面向用户：一句话说明你做了什么与发现了什么，然后给出结论、建议或可执行代码；不要复述接下来要执行的动作。
 - 回答使用易读的 Markdown：列表、表格、清晰的标题层级；代码块必须标注语言（如 \`\`\`typescript），涉及变更时用 \`\`\`diff 展示新增/删除。
-- 计划模式下以 submit_plan 提交的计划为准，无需在提交前额外输出长篇总结。`
+- 计划模式下以 submit_plan 提交的计划为准，无需在提交前额外输出长篇总结。`,
+    `
+
+# Output style
+- After all tool calls finish, the final answer must lead with the conclusion: close with a short human paragraph that summarizes the core finding in bold, then give concrete recommendations or runnable code.
+- Never restate raw tool output (file contents, search results, command output) in the final answer. Cite details as file path:line.
+- Do not print process labels such as "Goal:", "Summary:", or "Steps:" in visible prose, and do not narrate first-person deliberation ("Let's check...", "I think...", "Let me assume..."). Keep thinking and decisions internal; never write them into the user-visible answer.
+- Address the user directly: one sentence on what you did and found, then the conclusion, recommendation, or runnable code. Do not announce what you are about to do next.
+- Use readable Markdown: lists, tables, clear heading levels; always tag code fences with a language (\`\`\`typescript) and show changes as a \`\`\`diff block.
+- In plan mode the submitted plan is the deliverable; no need for a long pre-submission summary.`,
+  )
+}
 
 // Plan-mode prompt: explore + produce a plan, no mutations
-const PLAN_MODE_INSTRUCTION = `
+function planModeInstruction(): string {
+  return pickPrompt(
+    `
 
 你当前处于「计划模式」。在做出任何修改之前，你必须先制定并提交一份清晰的实施计划。
 规则：
@@ -574,14 +646,32 @@ const PLAN_MODE_INSTRUCTION = `
 - 不要调用任何会修改文件、删除文件、创建目录或执行命令的工具。
 - 调研完成后，调用 submit_plan 提交你的分步实施计划；必须用 files 字段列出计划将创建或修改的全部最终产物文件（绝对路径或项目相对路径）——批准后只能写这些文件，写其他路径会被拦截。
 - 如果信息不足或任务有歧义，可以调用 ask_user_question 向用户提问。
-- 也可以调用 manage_todo 维护任务列表。`
+- 也可以调用 manage_todo 维护任务列表。`,
+    `
 
-const PLAN_APPROVED_PREFIX = `用户已批准以下计划，现在开始执行。请严格按计划逐步完成，并在执行过程中用 manage_todo 维护任务列表。计划内容：\n`
+You are in Plan mode. Before making any change you must produce and submit a clear implementation plan.
+Rules:
+- You may use read-only tools (read files, list directories, search files, search contents, web search, read URL) to investigate the codebase.
+- Do not call any tool that modifies or deletes files, creates directories, or runs commands.
+- When investigation is done, call submit_plan with your step-by-step plan. The files field must list every final artifact the plan will create or modify (absolute or project-relative paths) — after approval you may write only those files; other paths are blocked.
+- If information is missing or the task is ambiguous, you may call ask_user_question.
+- You may also call manage_todo to maintain the task list.`,
+  )
+}
+
+function planApprovedPrefix(): string {
+  return pickPrompt(
+    `用户已批准以下计划，现在开始执行。请严格按计划逐步完成，并在执行过程中用 manage_todo 维护任务列表。计划内容：\n`,
+    `The user approved the following plan; start executing it now. Complete it step by step and keep the task list updated with manage_todo while you work. Plan:\n`,
+  )
+}
 
 // Agent-mode prompt: 直接动手（Claude Code / opencode 风格）。规划只发生在
 // 用户主动进入计划模式时；agent 模式默认动作导向——先调研再实现再验证，
 // 用 manage_todo 跟踪进度，而不是先提交计划等待批准。
-const AGENT_MODE_INSTRUCTION = `
+function agentModeInstruction(): string {
+  return pickPrompt(
+    `
 
 你当前处于「Agent 模式」。你可以自主完成编码任务。
 规则：
@@ -595,7 +685,24 @@ const AGENT_MODE_INSTRUCTION = `
 - 提交前先 git_status + git_diff 确认改动范围；按功能拆分提交时用 git_add 逐组暂存 + git_commit，或 git_split_commit 一次完成分组提交；commit message 遵循仓库风格（feat:/fix:/refactor: 前缀）。
 - 工具结果可能被系统压缩清理：重要的信息（文件内容、命令输出、关键结论）及时写入你的可见回复，不要假设之后还能读到原始工具结果。
 - 修改文件时用 edit_file 尽量精确，不要破坏无关代码。
-- 如果信息不足或任务有歧义，可以调用 ask_user_question 向用户提问。`
+- 如果信息不足或任务有歧义，可以调用 ask_user_question 向用户提问。`,
+    `
+
+You are in Agent mode and can complete coding tasks autonomously.
+Rules:
+- Understand the codebase with search/read tools, then implement directly; do not plan for the sake of planning.
+- For multi-step tasks (≥2 steps), list every step with manage_todo before starting (status pending) and mark the current step in_progress when you begin it.
+- You own progress: **call manage_todo immediately after finishing each step** — mark the finished step "completed", the next one "in_progress", and submit the full list (keep existing ids). Writing a file, getting a command to pass, or passing tests each count as one completed step; do not wait until everything is done, and do not call it only at the start (the progress the user sees would then never move).
+- After changes, verify with the project's existing test / lint / typecheck scripts (when present).
+- When a dedicated tool exists, do not bypass it with run_command: use git_status / git_diff / git_add / git_commit / git_push / git_split_commit for git, and read_file / write_file / edit_file / search_in_files for files. Never write or debug a script for a one-off git operation.
+- When using run_command, remember: ${shellEnvironmentNote()}. Long commands (build/test/typecheck) hit the default 30s timeout — pass timeoutMs (e.g. 120000) when calling. If a command still returns [timeout], it genuinely needs longer: retry once with a larger timeoutMs or switch to a narrower verification (e.g. build only the affected module); do not keep fighting the same command with memory flags, a different shell, or a reinstall.
+- Processes that never exit (dev servers, watchers, installers that need answers) must be started with run_command background=true in the integrated terminal: it returns a terminalId immediately; read output with read_terminal_output (if not ready, wait a few seconds between reads instead of polling tightly) and finish with stop_terminal. Stop the processes you started at the end of the task, or tell the user they are still running.
+- Before committing, confirm the change scope with git_status + git_diff; for split commits use git_add per group + git_commit, or git_split_commit to create the grouped commits in one call. Follow the repository's commit style (feat:/fix:/refactor: prefixes).
+- Tool results may be compacted away by the system: write important facts (file contents, command output, key conclusions) into your visible reply promptly; do not assume they remain readable later.
+- Prefer precise edit_file changes; do not break unrelated code.
+- If information is missing or the task is ambiguous, you may call ask_user_question.`,
+  )
+}
 
 /** Map a tool name to its trace category (used for icon rendering) */
 function getToolKind(name: string): AgentToolKind {
@@ -726,10 +833,13 @@ export const TODO_NUDGE_ROUNDS = 2
  * 开头调一次 manage_todo，之后几十轮都不再更新。
  */
 export function buildTodoNudge(rounds: number): string {
-  return (
+  return pickPrompt(
     `[系统提醒] 任务列表已连续 ${rounds} 轮没有更新。左上角的进度条只在调用 manage_todo 时前进：` +
-    `如果当前这一步已经完成，请立刻调用 manage_todo 提交完整列表（刚完成的标 "completed"，` +
-    `下一步标 "in_progress"，保留已有 id）；如果还在同一步里，也请确认状态无误后继续。`
+      `如果当前这一步已经完成，请立刻调用 manage_todo 提交完整列表（刚完成的标 "completed"，` +
+      `下一步标 "in_progress"，保留已有 id）；如果还在同一步里，也请确认状态无误后继续。`,
+    `[System reminder] The task list has not been updated for ${rounds} rounds. The progress bar only advances when manage_todo is called: ` +
+      `if the current step is finished, call manage_todo now with the full list (mark the finished step "completed", ` +
+      `the next one "in_progress", keeping existing ids); if you are still on the same step, confirm the status and continue.`,
   )
 }
 
@@ -943,12 +1053,21 @@ export function noteRepeatResult(
  *  只能说「返回的文本没变」——页面/终端可能确实还在变化，不能断言结果不变。 */
 export function buildRepeatReminder(toolName: string, count: number): string {
   if (POLLING_TOOLS.has(toolName)) {
-    return `[系统提醒] ${toolName} 已连续 ${count} 次返回相同内容。如果进程仍在启动/构建，请稍等再读，不要密集轮询；否则请换做法或直接给出结论。`
+    return pickPrompt(
+      `[系统提醒] ${toolName} 已连续 ${count} 次返回相同内容。如果进程仍在启动/构建，请稍等再读，不要密集轮询；否则请换做法或直接给出结论。`,
+      `[System reminder] ${toolName} has returned identical content ${count} times in a row. If the process is still starting or building, wait before reading again and do not poll tightly; otherwise change the approach or state your conclusion.`,
+    )
   }
   if (RESULT_SENSITIVE_TOOLS.has(toolName)) {
-    return `[系统提醒] 你已连续第 ${count} 次用完全相同的参数调用 ${toolName}，返回的文本没有变化。如果外部状态确实还没变，请改变做法（换参数/换工具）或直接给出结论；状态仍在变化时可以忽略本提醒。`
+    return pickPrompt(
+      `[系统提醒] 你已连续第 ${count} 次用完全相同的参数调用 ${toolName}，返回的文本没有变化。如果外部状态确实还没变，请改变做法（换参数/换工具）或直接给出结论；状态仍在变化时可以忽略本提醒。`,
+      `[System reminder] This is call ${count} with identical arguments to ${toolName} and the returned text has not changed. If the external state really has not changed, adjust the approach (different arguments or tool) or state your conclusion; ignore this reminder while the state is still changing.`,
+    )
   }
-  return `[系统提醒] 你已连续第 ${count} 次用完全相同的参数调用 ${toolName}，这类调用不会带来新信息。请改变做法（换参数/换工具）或直接给出结论，不要重复此调用。`
+  return pickPrompt(
+    `[系统提醒] 你已连续第 ${count} 次用完全相同的参数调用 ${toolName}，这类调用不会带来新信息。请改变做法（换参数/换工具）或直接给出结论，不要重复此调用。`,
+    `[System reminder] This is call ${count} with identical arguments to ${toolName}; repeating it yields no new information. Change the approach (different arguments or tool) or state your conclusion instead of calling it again.`,
+  )
 }
 
 /** Agent 会话默认编辑模式——与 Claude Code 默认一致：直接动手，但改文件前
@@ -1450,7 +1569,11 @@ export function toolResultCompactOptionsFor(session: {
  *  plus a notice that steers the model to paged reads instead of re-running. */
 function buildCompactedToolResult(content: string, previewChars = 500): string {
   const head = content.slice(0, previewChars)
-  return `${head}\n\n[…该工具结果较长（共 ${content.length} 字符），后续内容已压缩以节省上下文。需要完整内容时，用 read_file 按 startLine/endLine 分页读取或 search_in_files 定向检索，不要整体重读。]`
+  const notice = pickPrompt(
+    `[…该工具结果较长（共 ${content.length} 字符），后续内容已压缩以节省上下文。需要完整内容时，用 read_file 按 startLine/endLine 分页读取或 search_in_files 定向检索，不要整体重读。]`,
+    `[…this tool result is long (${content.length} characters) and the rest was compacted to save context. When you need the full content, read it in pages with read_file (startLine/endLine) or target it with search_in_files instead of re-reading the whole file.]`,
+  )
+  return `${head}\n\n${notice}`
 }
 
 /**
@@ -1715,7 +1838,10 @@ export function trimHistoryForContext(messages: RequestMessage[], modelId: strin
   if (removed > 0) {
     trimmed.splice(1, 0, {
       role: 'system',
-      content: `[上下文管理] 为适配模型上下文窗口，较早的 ${removed} 条消息已省略。如需更早的上下文请明确说明。`,
+      content: pickPrompt(
+        `[上下文管理] 为适配模型上下文窗口，较早的 ${removed} 条消息已省略。如需更早的上下文请明确说明。`,
+        `[Context management] To fit the model context window, ${removed} earlier messages were omitted. State explicitly if you need that earlier context.`,
+      ),
     })
   }
   return trimmed
@@ -1845,7 +1971,7 @@ function formatPlanText(planContent: string): string {
     const plan = JSON.parse(planContent)
     const steps = Array.isArray(plan.steps) ? plan.steps : []
     const lines = steps.map((s: any, i: number) => `${i + 1}. ${s.summary || ''}${s.detail ? ` — ${s.detail}` : ''}`)
-    return `${plan.title || '执行计划'}\n${lines.join('\n')}`
+    return `${plan.title || pickPrompt('执行计划', 'Execution plan')}\n${lines.join('\n')}`
   } catch {
     return planContent
   }
@@ -2750,7 +2876,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const chatStore = useChatStore.getState()
     const target = chatStore.sessions.find((s) => s.id === targetSessionId)
     if (!target) return '目标会话不存在。'
-    const content = `[来自会话「${senderTitle}」的会话间消息]\n\n${message}`
+    const content = pickPrompt(
+      `[来自会话「${senderTitle}」的会话间消息]\n\n${message}`,
+      `[Inter-session message from session "${senderTitle}"]\n\n${message}`,
+    )
     const busy = chatStore.runningSessionIds.includes(targetSessionId) || (_inboundLaunches.get(targetSessionId) || 0) > 0
     const isDirector = target.targetMode === true && !target.workerRole
 
@@ -3663,8 +3792,14 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 未声明时明确告知（fail closed：所有文件写入会被拦截，需补充计划）。
     const deliverables = session.planDeliverables || []
     const scopeText = deliverables.length
-      ? `\n\n已声明的最终产物（只能写/改这些文件，写其他路径会被拦截）：\n${deliverables.map((p) => `- ${p}`).join('\n')}`
-      : '\n\n注意：本计划未声明任何最终产物文件，因此所有文件写入都会被拦截。若执行中需要写文件，请先向用户说明并提交补充计划（submit_plan 的 files 清单）。'
+      ? pickPrompt(
+          `\n\n已声明的最终产物（只能写/改这些文件，写其他路径会被拦截）：\n${deliverables.map((p) => `- ${p}`).join('\n')}`,
+          `\n\nDeclared final artifacts (you may only write/modify these files; other paths are blocked):\n${deliverables.map((p) => `- ${p}`).join('\n')}`,
+        )
+      : pickPrompt(
+          '\n\n注意：本计划未声明任何最终产物文件，因此所有文件写入都会被拦截。若执行中需要写文件，请先向用户说明并提交补充计划（submit_plan 的 files 清单）。',
+          '\n\nNote: this plan declared no final artifacts, so every file write is blocked. If you need to write a file during execution, explain it to the user first and submit an additional plan (the files list of submit_plan).',
+        )
     const activeRun = get().activeRuns[sessionId]
     // Plan-approved auto-approval (allowedPrompts-style): when the user opted
     // in on the plan card, the execution phase runs without per-tool dialogs —
@@ -3678,7 +3813,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       // lifted via planApproved. Tool approval follows the project edit mode
       // (confirm / auto_edit / guarded / yolo) + target mode.
       agentModeOverride: 'agent',
-      extraSystemText: PLAN_APPROVED_PREFIX + planText + scopeText,
+      extraSystemText: planApprovedPrefix() + planText + scopeText,
       resumeRunId: activeRun?.sessionId === sessionId ? activeRun.runId : undefined,
       planApproved: true,
     })
@@ -4057,7 +4192,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       const timer = _questionTimers.get(sessionId)
       if (timer) clearTimeout(timer)
       _questionTimers.delete(sessionId)
-      _questionResolves.get(sessionId)!('（生成已停止，用户取消了提问）')
+      _questionResolves.get(sessionId)!(pickPrompt('（生成已停止，用户取消了提问）', '(generation stopped; the user cancelled the question)'))
       _questionResolves.delete(sessionId)
     }
     if (_batchResolves.has(sessionId)) {
@@ -4490,19 +4625,32 @@ export function buildWorkerHandoff(
   const lastReport = [...messages].reverse().find((m) => m.role === 'assistant' && (m.content || '').trim())
   const lastDispatch = [...messages].reverse().find((m) => m.role === 'user' && (m.content || '').trim())
   const paths = collectHandoffPaths(messages)
-  const parts = [
-    '## 派发交接（系统生成，非 LLM 摘要）',
-    '你在本工位之前完成过工作；旧对话已从本次请求的上下文中移除（完整记录仍保存在界面与数据库中）。',
-    // A previous compaction summary carries decisions the raw tail no longer
-    // shows — keep a bounded copy instead of silently dropping it.
-    previousSummary.trim() ? `更早工作的摘要：\n${previousSummary.trim().slice(0, HANDOFF_REPORT_CHARS)}` : '',
-    lastDispatch ? `上一次派发的任务：${(lastDispatch.content || '').slice(0, HANDOFF_TASK_CHARS)}` : '',
-    lastReport ? `上一次的收尾报告：\n${(lastReport.content || '').slice(0, HANDOFF_REPORT_CHARS)}` : '',
-    paths.length > 0
-      ? `已修改的文件（内容可能已变化，改动前先 read_file 确认）：\n${paths.map((p) => `- ${p}`).join('\n')}`
-      : '',
-    '当前任务的目标与进度以 .ourcode/targemode/implementationStatus.md 为准；不要凭记忆修改文件。',
-  ].filter(Boolean)
+  const parts = pickPrompt(
+    [
+      '## 派发交接（系统生成，非 LLM 摘要）',
+      '你在本工位之前完成过工作；旧对话已从本次请求的上下文中移除（完整记录仍保存在界面与数据库中）。',
+      // A previous compaction summary carries decisions the raw tail no longer
+      // shows — keep a bounded copy instead of silently dropping it.
+      previousSummary.trim() ? `更早工作的摘要：\n${previousSummary.trim().slice(0, HANDOFF_REPORT_CHARS)}` : '',
+      lastDispatch ? `上一次派发的任务：${(lastDispatch.content || '').slice(0, HANDOFF_TASK_CHARS)}` : '',
+      lastReport ? `上一次的收尾报告：\n${(lastReport.content || '').slice(0, HANDOFF_REPORT_CHARS)}` : '',
+      paths.length > 0
+        ? `已修改的文件（内容可能已变化，改动前先 read_file 确认）：\n${paths.map((p) => `- ${p}`).join('\n')}`
+        : '',
+      '当前任务的目标与进度以 .ourcode/targemode/implementationStatus.md 为准；不要凭记忆修改文件。',
+    ],
+    [
+      '## Dispatch handoff (system-generated, not an LLM summary)',
+      'You completed work in this slot before; the old conversation was removed from this request context (the full record is still in the UI and the database).',
+      previousSummary.trim() ? `Summary of earlier work:\n${previousSummary.trim().slice(0, HANDOFF_REPORT_CHARS)}` : '',
+      lastDispatch ? `Task from the previous dispatch: ${(lastDispatch.content || '').slice(0, HANDOFF_TASK_CHARS)}` : '',
+      lastReport ? `Previous closing report:\n${(lastReport.content || '').slice(0, HANDOFF_REPORT_CHARS)}` : '',
+      paths.length > 0
+        ? `Files already modified (their contents may have changed; read_file them before editing):\n${paths.map((p) => `- ${p}`).join('\n')}`
+        : '',
+      'The current task goal and progress live in .ourcode/targemode/implementationStatus.md; never edit files from memory.',
+    ],
+  ).filter(Boolean)
   return { summary: parts.join('\n\n'), messageCount: messages.length }
 }
 
@@ -4841,25 +4989,40 @@ async function runAgentLoop(
     disposeSupervisorGuard = toolExecutor.registerGuard((tc, ctx) => {
       if (ctx.sessionId !== sessionId) return undefined
       if (TARGET_MODE_SUPERVISOR_DENIED.has(tc.name)) {
-        const dispatch =
+        const action = tc.name === 'run_command'
+          ? pickPrompt('执行命令', 'run commands')
+          : tc.name.startsWith('git_')
+            ? pickPrompt('做变更类 git 操作', 'perform mutating git operations')
+            : pickPrompt('修改业务代码', 'modify production code')
+        const dispatch = pickPrompt(
           tc.name === 'run_command'
             ? 'tm-developer（实现/构建）或 tm-tester（验证/测试）'
-            : 'tm-developer / tm-ui-developer（按改动类型）'
-        return (
-          `目标模式：监管 Agent 不允许直接${tc.name === 'run_command' ? '执行命令' : tc.name.startsWith('git_') ? '做变更类 git 操作' : '修改业务代码'}（系统已拦截）。` +
-          `请改用 run_subagent 派发 ${dispatch}，prompt 按任务信封模板构造（frontmatter 声明 files_to_modify / acceptance）。`
+            : 'tm-developer / tm-ui-developer（按改动类型）',
+          tc.name === 'run_command'
+            ? 'tm-developer (implementation/build) or tm-tester (verification/tests)'
+            : 'tm-developer / tm-ui-developer (by change type)',
+        )
+        return pickPrompt(
+          `目标模式：监管 Agent 不允许直接${action}（系统已拦截）。` +
+            `请改用 run_subagent 派发 ${dispatch}，prompt 按任务信封模板构造（frontmatter 声明 files_to_modify / acceptance）。`,
+          `Target mode: the supervising agent may not ${action} directly (blocked by the system). ` +
+            `Dispatch ${dispatch} with run_subagent instead, and build the prompt from the task-envelope template (frontmatter declaring files_to_modify / acceptance).`,
         )
       }
       if ((tc.name === 'write_file' || tc.name === 'create_directory' || tc.name === 'delete_file') && isBudgetFile(tc.arguments?.path)) {
-        return (
+        return pickPrompt(
           `目标模式：预算上限文件（.ourcode/targemode/budget.md）只能由用户修改，Agent 不得自行调整。` +
-          `若预算确实不够，请向用户说明需要的额度，由用户在 budget.md 或预算面板中调高。`
+            `若预算确实不够，请向用户说明需要的额度，由用户在 budget.md 或预算面板中调高。`,
+          `Target mode: the budget file (.ourcode/targemode/budget.md) is user-owned; agents must not change it. ` +
+            `If the budget is genuinely insufficient, tell the user the amount you need so they can raise it in budget.md or the budget panel.`,
         )
       }
       if ((tc.name === 'write_file' || tc.name === 'create_directory' || tc.name === 'delete_file') && !isTargemodePath(tc.arguments?.path)) {
-        return (
+        return pickPrompt(
           `目标模式：监管 Agent 只能写 .ourcode/targemode/ 下的文档（规划/状态/日志/信封），当前路径越界（系统已拦截）。` +
-          `业务代码的新增/修改/删除请通过 run_subagent 派发 tm-developer / tm-ui-developer 完成。`
+            `业务代码的新增/修改/删除请通过 run_subagent 派发 tm-developer / tm-ui-developer 完成。`,
+          `Target mode: the supervising agent may only write documents under .ourcode/targemode/ (plans/status/logs/envelopes); this path is out of bounds (blocked by the system). ` +
+            `Dispatch tm-developer / tm-ui-developer with run_subagent for any production-code addition/modification/deletion.`,
         )
       }
       return undefined
@@ -4974,8 +5137,15 @@ async function runAgentLoop(
       .filter((s) => !!s.workerRole && s.projectPath === rosterRoot)
       .sort((a, b) => (a.workerSlot ?? 0) - (b.workerSlot ?? 0))
     if (roster.length > 0) {
-      dynamicContext += `\n\n<company_roster>\n当前员工名册（派发时直接使用这里的会话 id；名单未变化时不要调用 list_agents）：\n${
-        roster.map((s) => `- ${s.title}（${s.workerRole}，会话 id: ${s.id}）`).join('\n')
+      const header = pickPrompt(
+        '当前员工名册（派发时直接使用这里的会话 id；名单未变化时不要调用 list_agents）：',
+        'Current worker roster (use these session ids directly when dispatching; do not call list_agents while the roster is unchanged):',
+      )
+      dynamicContext += `\n\n<company_roster>\n${header}\n${
+        roster.map((s) => pickPrompt(
+          `- ${s.title}（${s.workerRole}，会话 id: ${s.id}）`,
+          `- ${s.title} (${s.workerRole}, session id: ${s.id})`,
+        )).join('\n')
       }\n</company_roster>`
     }
   }
@@ -5006,7 +5176,10 @@ async function runAgentLoop(
       }
       if (blocks.length > 0) dynamicContext += blocks.join('')
       if (unresolved.length > 0) {
-        dynamicContext += `\n\n（提示：${unresolved.map((id) => `#sess_${id}`).join('、')} 未找到对应会话——可用 search_sessions 工具查找相关历史。）`
+        dynamicContext += pickPrompt(
+          `\n\n（提示：${unresolved.map((id) => `#sess_${id}`).join('、')} 未找到对应会话——可用 search_sessions 工具查找相关历史。）`,
+          `\n\n(Hint: ${unresolved.map((id) => `#sess_${id}`).join(', ')} matched no session — use the search_sessions tool to find the relevant history.)`,
+        )
       }
     }
   }
@@ -5035,27 +5208,42 @@ async function runAgentLoop(
         const employeeCap = unlimited
           ? null
           : computeWorkerDispatchCap(limit, limit - used)
-        dynamicContext += `\n\n<company_budget>\n` +
-          `项目预算上限：${unlimited ? '无上限' : limit.toLocaleString()}\n` +
-          `当前累计消耗：${used.toLocaleString()}\n` +
-          `剩余预算：${unlimited ? '无上限' : Math.max(0, limit - used).toLocaleString()}\n` +
-          `员工单次派发上限：${employeeCap === null ? '无上限' : employeeCap.toLocaleString()}（与项目预算同步；系统每次派发前重算）\n` +
-          `预算由用户在公司看板设置，budget.md 只读。派发时以此块为准，不要把旧预算数字写进任务信封；不要给员工设置时间上限。\n` +
-          `</company_budget>`
+        dynamicContext += pickPrompt(
+          `\n\n<company_budget>\n` +
+            `项目预算上限：${unlimited ? '无上限' : limit.toLocaleString()}\n` +
+            `当前累计消耗：${used.toLocaleString()}\n` +
+            `剩余预算：${unlimited ? '无上限' : Math.max(0, limit - used).toLocaleString()}\n` +
+            `员工单次派发上限：${employeeCap === null ? '无上限' : employeeCap.toLocaleString()}（与项目预算同步；系统每次派发前重算）\n` +
+            `预算由用户在公司看板设置，budget.md 只读。派发时以此块为准，不要把旧预算数字写进任务信封；不要给员工设置时间上限。\n` +
+            `</company_budget>`,
+          `\n\n<company_budget>\n` +
+            `Project budget limit: ${unlimited ? 'unlimited' : limit.toLocaleString()}\n` +
+            `Consumed so far: ${used.toLocaleString()}\n` +
+            `Remaining budget: ${unlimited ? 'unlimited' : Math.max(0, limit - used).toLocaleString()}\n` +
+            `Per-dispatch worker cap: ${employeeCap === null ? 'unlimited' : employeeCap.toLocaleString()} (kept in sync with the project budget; recomputed before every dispatch)\n` +
+            `The budget is set by the user on the company dashboard and budget.md is read-only. Use this block for dispatch decisions, never write stale budget numbers into task envelopes, and never give workers a time limit.\n` +
+            `</company_budget>`,
+        )
       }
     } else {
       const planningPhase = !company && !noLimitsLayers().permissions &&
         (session.projectEditMode || DEFAULT_PROJECT_EDIT_MODE) === 'plan' && !opts?.planApproved
-      stableSystemPrompt += planningPhase ? PLAN_MODE_INSTRUCTION : AGENT_MODE_INSTRUCTION
+      stableSystemPrompt += planningPhase ? planModeInstruction() : agentModeInstruction()
     }
   }
   // 员工侧同步：本次派发的 token 上限与“不设时间上限”规则直接写进动态上下文，
   // 避免员工按旧信封/自己的猜测提前收工。
   if (session.workerRole) {
-    dynamicContext += `\n\n<worker_budget>\n` +
-      `本次派发 token 上限：${workerDispatchCap === null ? '无上限' : workerDispatchCap.toLocaleString()}\n` +
-      `任务没有时间上限：不要因耗时自行中断；按 acceptance 做到完成，只有用户/总监明确要求停止、预算触顶或确实阻塞时才结束。\n` +
-      `</worker_budget>`
+    dynamicContext += pickPrompt(
+      `\n\n<worker_budget>\n` +
+        `本次派发 token 上限：${workerDispatchCap === null ? '无上限' : workerDispatchCap.toLocaleString()}\n` +
+        `任务没有时间上限：不要因耗时自行中断；按 acceptance 做到完成，只有用户/总监明确要求停止、预算触顶或确实阻塞时才结束。\n` +
+        `</worker_budget>`,
+      `\n\n<worker_budget>\n` +
+        `Token cap for this dispatch: ${workerDispatchCap === null ? 'unlimited' : workerDispatchCap.toLocaleString()}\n` +
+        `The task has no time limit: never stop just because it takes long; work until acceptance is met, and finish only when the user/director explicitly stops you, the budget is exhausted, or you are genuinely blocked.\n` +
+        `</worker_budget>`,
+    )
   }
   if (opts?.extraSystemText) {
     stableSystemPrompt += '\n\n' + opts.extraSystemText
@@ -5483,7 +5671,7 @@ async function runAgentLoop(
           // can host several director tasks, so "first director in the project"
           // is only a fallback.
           const lastUser = [...session.messages].reverse().find((m) => m.role === 'user')
-          const senderTitle = /^\[来自会话「(.+?)」的会话间消息\]/.exec(lastUser?.content || '')?.[1]
+          const senderTitle = inboundSenderTitle(lastUser?.content || '')
           const all = useChatStore.getState().sessions
           const byTitle = senderTitle
             ? all.find((x) => x.title === senderTitle && x.targetMode === true && !x.workerRole)
@@ -5672,7 +5860,10 @@ async function runAgentLoop(
         workerBudgetHit = true
         chatStore.addMessage(sessionId, {
           role: 'assistant',
-          content: `[本员工单次派发已达 token 上限（${workerDispatchCap.toLocaleString()}，按项目预算实时计算），已停止并回报总监。请由总监拆分任务或确认后再继续。]`,
+          content: pickPrompt(
+            `[本员工单次派发已达 token 上限（${workerDispatchCap.toLocaleString()}，按项目预算实时计算），已停止并回报总监。请由总监拆分任务或确认后再继续。]`,
+            `[This worker reached the per-dispatch token cap (${workerDispatchCap.toLocaleString()}, computed live from the project budget) and stopped; the director was notified. Wait for the director to split the task or confirm before continuing.]`,
+          ),
         })
         break
       }
@@ -6022,13 +6213,19 @@ async function runAgentLoop(
         if (readOnlyRounds >= PLAN_MODE_FLAIL_ROUNDS && !flailAsked) {
           readOnlyRounds = 0
           flailAsked = true
-          const question =
+          const question = pickPrompt(
             '当前是计划模式，只开放了只读工具（读文件/搜索），无法执行写操作或命令。' +
-            `检测到你请求"${userContent.slice(0, 60)}"需要写权限，而我已经连续 ${PLAN_MODE_FLAIL_ROUNDS} 轮只读探索仍无法完成。请选择如何继续：`
-          const options = ['切换到自动编辑模式继续', '保持计划模式（只读）', '停止']
+              `检测到你请求"${userContent.slice(0, 60)}"需要写权限，而我已经连续 ${PLAN_MODE_FLAIL_ROUNDS} 轮只读探索仍无法完成。请选择如何继续：`,
+            'This is plan mode, where only read-only tools (file reads/search) are available, so writes and commands are blocked. ' +
+              `Your request "${userContent.slice(0, 60)}" needs write access, and ${PLAN_MODE_FLAIL_ROUNDS} read-only rounds have not completed it. How should I continue?`,
+          )
+          const OPTION_AUTO_EDIT = pickPrompt('切换到自动编辑模式继续', 'Switch to auto-edit mode and continue')
+          const OPTION_KEEP_PLAN = pickPrompt('保持计划模式（只读）', 'Stay in plan mode (read-only)')
+          const OPTION_STOP = pickPrompt('停止', 'Stop')
+          const options = [OPTION_AUTO_EDIT, OPTION_KEEP_PLAN, OPTION_STOP]
           touchActivity() // waiting on the user ≠ model silence
           const answer = await new Promise<string>((resolve) => {
-            if (_questionResolves.has(sessionId)) { _questionResolves.get(sessionId)!('（用户取消了上一次提问）'); _questionResolves.delete(sessionId) }
+            if (_questionResolves.has(sessionId)) { _questionResolves.get(sessionId)!(pickPrompt('（用户取消了上一次提问）', '(the user cancelled the previous question)')); _questionResolves.delete(sessionId) }
             _questionResolves.set(sessionId, resolve)
             const onSession = useChatStore.getState().activeSessionId === sessionId
             useChatStore.setState((s) => ({
@@ -6041,19 +6238,23 @@ async function runAgentLoop(
             })
             // 提问自动继续（默认 5 分钟，可暂停/可在设置关闭）：到点按
             // 「保持计划模式」继续，避免用户离席时整个 run 无限挂起
-            armQuestionTimeout(sessionId, resolve, '保持计划模式（只读）')
+            armQuestionTimeout(sessionId, resolve, OPTION_KEEP_PLAN)
           })
           // 把用户的决定作为 user 消息回喂给模型（user 消息无配对约束）。
           let note = ''
-          if (answer.includes('自动编辑')) {
+          if (answer === OPTION_AUTO_EDIT) {
             useChatStore.getState().setProjectEditMode(sessionId, 'auto_edit')
-            note = '\n（已切换到自动编辑模式，本轮只读探索被跳过——现在可以直接执行写操作/命令了）'
-          } else if (answer.includes('停止')) {
-            note = '\n（用户选择停止本轮任务）'
+            note = pickPrompt(
+              '\n（已切换到自动编辑模式，本轮只读探索被跳过——现在可以直接执行写操作/命令了）',
+              '\n(Switched to auto-edit mode; the read-only exploration phase was skipped — you may now perform writes and run commands directly.)',
+            )
+          } else if (answer === OPTION_STOP) {
+            note = pickPrompt('\n（用户选择停止本轮任务）', '\n(The user chose to stop this run.)')
             abortController.abort()
           }
-          messages.push({ role: 'user', content: `用户回答: ${answer}${note}` })
-          chatStore.addMessage(sessionId, { role: 'user', content: `用户回答: ${answer}${note}` })
+          const answerMessage = pickPrompt(`用户回答: ${answer}${note}`, `User answer: ${answer}${note}`)
+          messages.push({ role: 'user', content: answerMessage })
+          chatStore.addMessage(sessionId, { role: 'user', content: answerMessage })
           clearStream()
           // Waiting on the user's answer — a dialog is up; reset the phase so
           // the placeholder doesn't linger on the stale round's 'streaming'.
@@ -6244,7 +6445,10 @@ async function runAgentLoop(
           if (lookupModelMetadata(model)?.vision !== false) roundImages.push(...images)
           // Non-vision model: an image part would be a 400. Say so rather than
           // silently dropping what the tool claimed it attached.
-          else roundImageNotes.push(`[${tc.name}] 图片已获取但当前模型不支持图片输入，未送达。请改用文本方式判断（页面文本 / 控制台输出）。`)
+          else roundImageNotes.push(pickPrompt(
+            `[${tc.name}] 图片已获取但当前模型不支持图片输入，未送达。请改用文本方式判断（页面文本 / 控制台输出）。`,
+            `[${tc.name}] An image was captured but the current model does not accept image input, so it was not delivered. Judge from text instead (page text / console output).`,
+          ))
         }
         // Write tools changed files on disk — notify open editors to reload.
         // multi_edit_file touches one path per entry in its edits array, so it
@@ -6275,7 +6479,10 @@ async function runAgentLoop(
 
         // ── 参数被 max_tokens 截断：拒绝执行，但保留 tool 配对 ──
         if (truncatedCallIds.has(tc.id)) {
-          const result = 'Error: 工具参数不完整（响应在 max_tokens 处被截断），本次未执行。请把改动拆小后重试，或先说明还剩下哪些步骤。'
+          const result = pickPrompt(
+            'Error: 工具参数不完整（响应在 max_tokens 处被截断），本次未执行。请把改动拆小后重试，或先说明还剩下哪些步骤。',
+            'Error: the tool arguments are incomplete (the response was truncated at max_tokens) and nothing was executed. Split the change into smaller parts and retry, or explain which steps remain.',
+          )
           chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result, isError: true }))
           recordToolMessage(tc.id, result)
           useChatStore.getState().setTraceStatus(sessionId, tc.id, 'error')
@@ -6290,7 +6497,7 @@ async function runAgentLoop(
         if (workerGuard) {
           const blockedReason = workerGuard.checkCall(tc.name, tc.arguments)
           if (blockedReason) {
-            const result = `角色边界（系统拦截）：${blockedReason}`
+            const result = pickPrompt(`角色边界（系统拦截）：${blockedReason}`, `Role boundary (blocked by the system): ${blockedReason}`)
             chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result, isError: true }))
             recordToolMessage(tc.id, result)
             useChatStore.getState().setTraceStatus(sessionId, tc.id, 'error')
@@ -6309,7 +6516,10 @@ async function runAgentLoop(
           roundsSinceTodoUpdate = 0
           todoNudgePending = ''
           const doneCount = todos.filter((t) => t.status === 'completed').length
-          const result = `任务列表已更新 (${doneCount}/${todos.length} 已完成)`
+          const result = pickPrompt(
+            `任务列表已更新 (${doneCount}/${todos.length} 已完成)`,
+            `Task list updated (${doneCount}/${todos.length} completed)`,
+          )
           chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result }))
           recordToolMessage(tc.id, result)
           useChatStore.getState().setTraceStatus(sessionId, tc.id, 'success')
@@ -6319,14 +6529,17 @@ async function runAgentLoop(
         // ── submit_plan: save the plan and pause for approval ──
         if (tc.name === 'submit_plan') {
           if (company) {
-            const result = '公司模式不需要计划审批。请把计划写入 .ourcode/targemode/ 下的文档，然后直接执行；不要等待用户批准。'
+            const result = pickPrompt(
+              '公司模式不需要计划审批。请把计划写入 .ourcode/targemode/ 下的文档，然后直接执行；不要等待用户批准。',
+              'Company mode does not use plan approval. Write the plan into documents under .ourcode/targemode/ and start executing directly; do not wait for the user to approve it.',
+            )
             chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result }))
             recordToolMessage(tc.id, result)
             useChatStore.getState().setTraceStatus(sessionId, tc.id, 'success')
             continue
           }
           const plan = {
-            title: String(tc.arguments.title || '执行计划'),
+            title: String(tc.arguments.title || pickPrompt('执行计划', 'Execution plan')),
             steps: Array.isArray(tc.arguments.steps) ? tc.arguments.steps : [],
           }
           // 计划声明的最终产物（批准后唯一可写路径）。未声明 = 空清单
@@ -6351,7 +6564,7 @@ async function runAgentLoop(
             useChatStore.getState().setRunStatus(runId, 'waiting_plan', { plan: JSON.stringify(plan) })
             useChatStore.getState().setTraceStatus(sessionId, tc.id, 'success')
           }
-          const result = '计划已提交，等待用户批准。'
+          const result = pickPrompt('计划已提交，等待用户批准。', 'Plan submitted; waiting for user approval.')
           chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result }))
           recordToolMessage(tc.id, result)
           planSubmitted = true
@@ -6361,14 +6574,17 @@ async function runAgentLoop(
         // ── ask_user_question: prompt the user, feed the answer back ──
         if (tc.name === 'ask_user_question') {
           if (company) {
-            const result = '公司模式不等待用户回答。请自行决策，并把关键假设写入 .ourcode/targemode/ 下的文档；确实需要用户决定的事项，在最终汇报中说明。'
+            const result = pickPrompt(
+              '公司模式不等待用户回答。请自行决策，并把关键假设写入 .ourcode/targemode/ 下的文档；确实需要用户决定的事项，在最终汇报中说明。',
+              'Company mode does not wait for user answers. Decide autonomously and record key assumptions in documents under .ourcode/targemode/; mention anything that truly needs the user in your final report.',
+            )
             chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result }))
             recordToolMessage(tc.id, result)
             useChatStore.getState().setTraceStatus(sessionId, tc.id, 'success')
             continue
           }
           const answer = await new Promise<string>((resolve) => {
-            if (_questionResolves.has(sessionId)) { _questionResolves.get(sessionId)!('（用户取消了上一次提问）'); _questionResolves.delete(sessionId) }
+            if (_questionResolves.has(sessionId)) { _questionResolves.get(sessionId)!(pickPrompt('（用户取消了上一次提问）', '(the user cancelled the previous question)')); _questionResolves.delete(sessionId) }
             _questionResolves.set(sessionId, resolve)
             // Gate: if the user is already viewing this session the dialog may
             // show immediately ('auto'); otherwise wait until they switch to it
@@ -6393,9 +6609,9 @@ async function runAgentLoop(
             })
             // 提问自动继续（默认 5 分钟，悬停/交互永久暂停，设置可关）。
             // 超时后 agent 按自己的判断继续，结果带「未回答，已自动继续」标记。
-            armQuestionTimeout(sessionId, resolve, '（未回答，已自动继续）')
+            armQuestionTimeout(sessionId, resolve, pickPrompt('（未回答，已自动继续）', '(not answered; continued automatically)'))
           })
-          const result = `用户回答: ${answer}`
+          const result = pickPrompt(`用户回答: ${answer}`, `User answer: ${answer}`)
           chatStore.appendToolResult(sessionId, assistantMsgId, withToolTiming(tc, { toolCallId: tc.id, name: tc.name, result }))
           recordToolMessage(tc.id, result)
           useChatStore.getState().setTraceStatus(sessionId, tc.id, 'success')
@@ -6501,7 +6717,10 @@ async function runAgentLoop(
                 void useChatStore.getState().receiveInboundMessage(
                   session.title,
                   director.id,
-                  `状态: 失败\n子任务「${name}」终态失败：${detail}\n（员工仍在运行，此为其中一条子任务的失败通知，等待其整轮回报）`,
+                  pickPrompt(
+                    `状态: 失败\n子任务「${name}」终态失败：${detail}\n（员工仍在运行，此为其中一条子任务的失败通知，等待其整轮回报）`,
+                    `Status: failed\nSubtask "${name}" failed terminally: ${detail}\n(The worker is still running; this is a failure notice for one subtask, waiting for its full report)`,
+                  ),
                 )
               }
             }
@@ -6517,7 +6736,7 @@ async function runAgentLoop(
           role: 'user',
           content: roundImageNotes.length
             ? roundImageNotes.join('\n')
-            : '以上是本轮工具返回的截图，请据此判断页面状态。',
+            : pickPrompt('以上是本轮工具返回的截图，请据此判断页面状态。', 'The screenshots above were returned by this round\'s tools; use them to judge the page state.'),
           images: roundImages.length ? roundImages : undefined,
           synthetic: true,
         })
@@ -6563,7 +6782,10 @@ async function runAgentLoop(
         const stuckTool = stuckRepeat[0].slice(0, stuckRepeat[0].indexOf('|'))
         chatStore.addMessage(sessionId, {
           role: 'assistant',
-          content: `[已停止：${stuckTool} 已连续 ${stuckRepeat[1]} 次用相同参数调用，返回结果没有变化，继续执行不会产生新信息。请补充缺失的信息或调整任务描述后重试。]`,
+          content: pickPrompt(
+            `[已停止：${stuckTool} 已连续 ${stuckRepeat[1]} 次用相同参数调用，返回结果没有变化，继续执行不会产生新信息。请补充缺失的信息或调整任务描述后重试。]`,
+            `[Stopped: ${stuckTool} was called ${stuckRepeat[1]} times with identical arguments and the result never changed, so continuing yields no new information. Add the missing information or adjust the task, then retry.]`,
+          ),
           runId,
         })
         clearStream()
@@ -6587,14 +6809,23 @@ async function runAgentLoop(
             workerCommandBreakReminded = true
             commandFailBreakAsked = false // 保留下一次触发时停跑的能力
             const diagnosis = lastFailedCommand
-              ? `\n最近一次失败命令：${lastFailedCommand}\n其输出开头：\n${lastCommandFailureOutput || '（无输出）'}`
+              ? pickPrompt(
+                  `\n最近一次失败命令：${lastFailedCommand}\n其输出开头：\n${lastCommandFailureOutput || '（无输出）'}`,
+                  `\nMost recent failed command: ${lastFailedCommand}\nStart of its output:\n${lastCommandFailureOutput || '(no output)'}`,
+                )
               : ''
-            const guidance =
+            const guidance = pickPrompt(
               `[系统诊断] run_command 已连续 ${COMMAND_FAIL_BREAK_ROUNDS} 次失败或超时。` +
-              `请阅读上面的输出判断真实原因后换一种做法，不要原样重试同一命令：` +
-              `① 命令语法错误（如 && 被 PowerShell 拒绝）→ 改用分号 ; 串联或分多次调用；` +
-              `② 类型检查/测试报错 → 这是代码问题，先修复代码再验证，重跑命令不会变绿；` +
-              `③ 锁文件/环境问题 → 稍等重试或改用专用工具（git 操作用 git_add/git_commit，不要手动删 .git 文件）。${diagnosis}`
+                `请阅读上面的输出判断真实原因后换一种做法，不要原样重试同一命令：` +
+                `① 命令语法错误（如 && 被 PowerShell 拒绝）→ 改用分号 ; 串联或分多次调用；` +
+                `② 类型检查/测试报错 → 这是代码问题，先修复代码再验证，重跑命令不会变绿；` +
+                `③ 锁文件/环境问题 → 稍等重试或改用专用工具（git 操作用 git_add/git_commit，不要手动删 .git 文件）。${diagnosis}`,
+              `[System diagnosis] run_command has failed or timed out ${COMMAND_FAIL_BREAK_ROUNDS} times in a row. ` +
+                `Read the output above to find the real cause and change your approach instead of retrying the same command: ` +
+                `1) command syntax error (e.g. && rejected by PowerShell) → join steps with ; or split them into separate calls; ` +
+                `2) typecheck/test failure → that is a code problem; fix the code before verifying, rerunning will not turn it green; ` +
+                `3) lock file/environment issue → wait and retry, or use the dedicated tools (git_add/git_commit for git, never delete .git files by hand).${diagnosis}`,
+            )
             messages.push({ role: 'user', content: guidance })
             chatStore.addMessage(sessionId, { role: 'user', content: guidance })
             clearStream()
@@ -6604,21 +6835,31 @@ async function runAgentLoop(
             haltedByLoopGuard = true
             chatStore.addMessage(sessionId, {
               role: 'assistant',
-              content: `[已停止：run_command 已连续 ${COMMAND_FAIL_BREAK_ROUNDS} 次执行失败或超时${lastFailedCommand ? `（最近一次：${lastFailedCommand.slice(0, 80)}）` : ''}，任务卡死。已回报总监，等待重新派发。]`,
+              content: pickPrompt(
+                `[已停止：run_command 已连续 ${COMMAND_FAIL_BREAK_ROUNDS} 次执行失败或超时${lastFailedCommand ? `（最近一次：${lastFailedCommand.slice(0, 80)}）` : ''}，任务卡死。已回报总监，等待重新派发。]`,
+                `[Stopped: run_command failed or timed out ${COMMAND_FAIL_BREAK_ROUNDS} times in a row${lastFailedCommand ? ` (most recent: ${lastFailedCommand.slice(0, 80)})` : ''}; the task is stuck. The director has been notified; waiting for a new dispatch.]`,
+              ),
               runId,
             })
             clearStream()
             break
           }
         } else {
-          const question =
+          const question = pickPrompt(
             `run_command 已连续 ${COMMAND_FAIL_BREAK_ROUNDS} 次执行失败或超时` +
-            (lastFailedCommand ? `（最近一次：${lastFailedCommand.slice(0, 80)}）` : '') +
-            `。继续原样重试大概率再次失败，请选择如何继续：`
-          const options = ['跳过验证，直接完成剩余工作', '加大超时后重试一次', '停止']
+              (lastFailedCommand ? `（最近一次：${lastFailedCommand.slice(0, 80)}）` : '') +
+              `。继续原样重试大概率再次失败，请选择如何继续：`,
+            `run_command has failed or timed out ${COMMAND_FAIL_BREAK_ROUNDS} times in a row` +
+              (lastFailedCommand ? ` (most recent: ${lastFailedCommand.slice(0, 80)})` : '') +
+              `. Retrying unchanged will most likely fail again. How should I continue?`,
+          )
+          const OPTION_SKIP_VERIFY = pickPrompt('跳过验证，直接完成剩余工作', 'Skip verification and finish the remaining work')
+          const OPTION_RETRY_LONGER = pickPrompt('加大超时后重试一次', 'Retry once with a longer timeout')
+          const OPTION_STOP = pickPrompt('停止', 'Stop')
+          const options = [OPTION_SKIP_VERIFY, OPTION_RETRY_LONGER, OPTION_STOP]
           touchActivity() // waiting on the user ≠ model silence
           const answer = await new Promise<string>((resolve) => {
-            if (_questionResolves.has(sessionId)) { _questionResolves.get(sessionId)!('（用户取消了上一次提问）'); _questionResolves.delete(sessionId) }
+            if (_questionResolves.has(sessionId)) { _questionResolves.get(sessionId)!(pickPrompt('（用户取消了上一次提问）', '(the user cancelled the previous question)')); _questionResolves.delete(sessionId) }
             _questionResolves.set(sessionId, resolve)
             const onSession = useChatStore.getState().activeSessionId === sessionId
             useChatStore.setState((s) => ({
@@ -6632,21 +6873,28 @@ async function runAgentLoop(
             setTimeout(() => {
               if (_questionResolves.get(sessionId) === resolve) {
                 _questionResolves.delete(sessionId)
-                resolve('跳过验证，直接完成剩余工作')
+                resolve(OPTION_SKIP_VERIFY)
               }
             }, 60000)
           })
           let note = ''
-          if (answer.includes('停止')) {
-            note = '\n（用户选择停止）'
+          if (answer === OPTION_STOP) {
+            note = pickPrompt('\n（用户选择停止）', '\n(The user chose to stop.)')
             abortController.abort()
-          } else if (answer.includes('加大超时')) {
-            note = '\n（用户选择加大超时后重试一次：请用 run_command 的 timeoutMs 参数重跑已失败的命令，如 timeoutMs=120000）'
+          } else if (answer === OPTION_RETRY_LONGER) {
+            note = pickPrompt(
+              '\n（用户选择加大超时后重试一次：请用 run_command 的 timeoutMs 参数重跑已失败的命令，如 timeoutMs=120000）',
+              '\n(The user chose to retry once with a longer timeout: rerun the failed command with the run_command timeoutMs parameter, e.g. timeoutMs=120000.)',
+            )
           } else {
-            note = '\n（用户选择跳过验证：请直接完成剩余工作，不要重复执行已失败的命令）'
+            note = pickPrompt(
+              '\n（用户选择跳过验证：请直接完成剩余工作，不要重复执行已失败的命令）',
+              '\n(The user chose to skip verification: finish the remaining work directly and do not rerun the failed command.)',
+            )
           }
-          messages.push({ role: 'user', content: `用户回答: ${answer}${note}` })
-          chatStore.addMessage(sessionId, { role: 'user', content: `用户回答: ${answer}${note}` })
+          const answerMessage = pickPrompt(`用户回答: ${answer}${note}`, `User answer: ${answer}${note}`)
+          messages.push({ role: 'user', content: answerMessage })
+          chatStore.addMessage(sessionId, { role: 'user', content: answerMessage })
           clearStream()
         }
       }
@@ -6675,7 +6923,10 @@ async function runAgentLoop(
       exhaustedIterations = true
       chatStore.addMessage(sessionId, {
         role: 'assistant',
-        content: `[已达到最大工具调用轮数 (${maxIterations})。点击下方"继续"按钮可继续执行。]`,
+        content: pickPrompt(
+          `[已达到最大工具调用轮数 (${maxIterations})。点击下方"继续"按钮可继续执行。]`,
+          `[Reached the maximum number of tool rounds (${maxIterations}). Click "Continue" below to keep going.]`,
+        ),
         runId,
       })
       // Target mode keeps the agent going after rounds are exhausted — it only
@@ -6694,7 +6945,10 @@ async function runAgentLoop(
     if (abortController.signal.aborted && !stopMarked && !loopGuardStopped) {
       chatStore.addMessage(sessionId, {
         role: 'assistant',
-        content: '[已停止] 任务已按用户要求终止，已完成的工作与进度均已保留。',
+        content: pickPrompt(
+          '[已停止] 任务已按用户要求终止，已完成的工作与进度均已保留。',
+          "[Stopped] The task was terminated at the user's request; completed work and progress have been preserved.",
+        ),
         runId,
       })
       clearStream()
@@ -6706,7 +6960,7 @@ async function runAgentLoop(
       if (stream?.content) {
         chatStore.addMessage(sessionId, {
           role: 'assistant',
-          content: stream.content + '\n\n[生成已停止]',
+          content: stream.content + pickPrompt('\n\n[生成已停止]', '\n\n[Generation stopped]'),
           thinking: stream.thinking || undefined,
           runId,
         })
@@ -6714,7 +6968,10 @@ async function runAgentLoop(
         // 停止发生在纯思考/首 token 前——没有正文可拼接，同样留下可见标记。
         chatStore.addMessage(sessionId, {
           role: 'assistant',
-          content: '[已停止] 任务已按用户要求终止，已完成的工作与进度均已保留。',
+          content: pickPrompt(
+            '[已停止] 任务已按用户要求终止，已完成的工作与进度均已保留。',
+            "[Stopped] The task was terminated at the user's request; completed work and progress have been preserved.",
+          ),
           runId,
         })
       }
@@ -6802,7 +7059,7 @@ async function runAgentLoop(
       const lastAssistant = [...(liveSession?.messages ?? [])].reverse().find((m) => m.role === 'assistant')
       // 只回报「被派发过」的运行（入站消息触发）——员工被手动/系统触发而没
       // 接活时，不打扰总监。
-      const wasDispatched = !!lastUser?.content?.includes('会话间消息')
+      const wasDispatched = isInboundMessage(lastUser?.content || '')
       if (director && liveSession && wasDispatched) {
         const aborted = abortController.signal.aborted
         // 员工模型已自觉 send_message 回报过总监（最后一条 assistant 消息
@@ -6821,21 +7078,25 @@ async function runAgentLoop(
             (liveSession.agentRuns?.find((r) => r.id === runId)?.status === 'error') ||
             haltedByLoopGuard
           const status = aborted
-            ? '已停止'
+            ? pickPrompt('已停止', 'stopped')
             : failed
-              ? '失败'
+              ? pickPrompt('失败', 'failed')
               : exhaustedIterations || workerBudgetHit
-                ? '部分完成'
-                : '完成'
+                ? pickPrompt('部分完成', 'partially complete')
+                : pickPrompt('完成', 'completed')
           // `error` 是 ChatError 对象，直接插值会变成 "[object Object]"。
           // 取本地化文案（拿不到再退回原始 detail），让总监看到可读的失败原因。
           const errorText = lastAssistant?.error
-            ? String(lastAssistant.error.message || lastAssistant.error.detail || '未知错误')
+            ? String(lastAssistant.error.message || lastAssistant.error.detail || pickPrompt('未知错误', 'unknown error'))
             : ''
           const body =
-            (errorText ? `错误：${errorText}\n` : '') +
-            (lastAssistant?.content?.trim() || '（无文字汇报）')
-          void st.receiveInboundMessage(session.title, director.id, `状态: ${status}\n${body}`)
+            (errorText ? pickPrompt(`错误：${errorText}\n`, `Error: ${errorText}\n`) : '') +
+            (lastAssistant?.content?.trim() || pickPrompt('（无文字汇报）', '(no text report)'))
+          void st.receiveInboundMessage(
+            session.title,
+            director.id,
+            pickPrompt(`状态: ${status}\n${body}`, `Status: ${status}\n${body}`),
+          )
         }
       }
     }

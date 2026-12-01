@@ -9,6 +9,7 @@ import { useUpdateStore } from '@/stores/updateStore'
 import { UserPreferences } from '@/types'
 import { resolveWebToolsConfig } from '@/services/web/config'
 import { askText } from '@/components/Common/PromptDialog'
+import { resolveLocale, getSystemLocale, type LanguagePreference } from '@/i18n'
 import ApiConfigTab from './ApiConfigTab'
 import ClawChannelTab from './ClawChannelTab'
 import AgentTasksPanel from '../Sidebar/AgentTasksPanel'
@@ -19,6 +20,7 @@ import PluginSection from '../Plugin/PluginSection'
 import NoLimitsSettingsSection from './NoLimitsSettingsSection'
 import ComputerUseSection from './ComputerUseSection'
 import BrowserSection from './BrowserSection'
+import ClientSimulationSection from './ClientSimulationSection'
 import SettingsLayout, { type SettingsNavGroup, type SettingsTabKey } from './SettingsLayout'
 import {
   T_META,
@@ -74,7 +76,7 @@ const NAV_GROUPS: SettingsNavGroup[] = [
       {
         key: 'appearance',
         label: '外观偏好',
-        hint: '主题、强调色、界面语言与字号',
+        hint: '主题、强调色、界面语言、提示词语言与字号',
         icon: <svg {...ICON}><rect x="2" y="3" width="20" height="14" rx="2" /><line x1="8" y1="21" x2="16" y2="21" /><line x1="12" y1="17" x2="12" y2="21" /></svg>,
       },
       {
@@ -144,6 +146,12 @@ const NAV_GROUPS: SettingsNavGroup[] = [
         fullBleed: true,
         icon: <svg {...ICON}><circle cx="12" cy="12" r="3" /><path d="M12 9V4" /><path d="M9.6 10.2 5.8 7.4" /><path d="M14.4 10.2 18.2 7.4" /><path d="M9.6 13.8 5.8 16.6" /><path d="M14.4 13.8 18.2 16.6" /><circle cx="12" cy="3.2" r="1.4" /><circle cx="4.9" cy="6.9" r="1.4" /><circle cx="19.1" cy="6.9" r="1.4" /><circle cx="4.9" cy="17.1" r="1.4" /><circle cx="19.1" cy="17.1" r="1.4" /></svg>,
       },
+      {
+        key: 'simulation',
+        label: '模拟',
+        hint: '把模型请求伪装成中转站白名单里的编程客户端',
+        icon: <svg {...ICON}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c0-3.6 3-6.2 6.5-6.2 1.2 0 2.4.3 3.3.9" /><path d="m15.5 18 2 2 4-4" /></svg>,
+      },
     ],
   },
 ]
@@ -152,6 +160,13 @@ export default function SettingsModal() {
   const { preferences, savePreferences } = useEditorStore()
   // 编辑器页的「压缩使用模型」下拉需要当前配置组的模型列表。
   const models = useConfigStore((s) => s.models)
+  // UI language for the labels of the language rows themselves. Derived from
+  // the preference (not getLocale()) so the labels flip in the same render the
+  // preference changes, without waiting for App's locale effect.
+  const uiEnglish = resolveLocale(
+    (preferences.language ?? 'system') as LanguagePreference,
+    getSystemLocale(),
+  ) === 'en-US'
   const { isSettingsOpen, closeSettings, setTheme, setThemeColor } = useUIStore()
   const themeColor = useUIStore((s) => s.themeColor)
   const shortcutStore = useShortcutStore()
@@ -314,18 +329,45 @@ export default function SettingsModal() {
             </div>
           }
         />
+      </SettingsSection>
+
+      <SettingsSection
+        title={uiEnglish ? 'Language' : '语言'}
+        description={uiEnglish
+          ? 'The interface language and the AI prompt language are independent settings — one does not follow the other.'
+          : '界面语言与 AI 提示词语言是两个独立设置，互不影响。'}
+      >
         <SettingRow
-          label="界面语言"
-          desc="切换中文或英文界面，重启后完全生效"
+          label={uiEnglish ? 'Interface language' : '界面语言'}
+          desc={uiEnglish
+            ? 'Switch the Chinese or English interface (fully effective after restart). Does not affect the AI prompt language.'
+            : '切换中文或英文界面，重启后完全生效；不影响下面的提示词语言。'}
           right={
             <SettingsSegmented
-              label="界面语言"
+              label={uiEnglish ? 'Interface language' : '界面语言'}
               value={preferences.language}
               onChange={(next) => savePreferences({ language: next as typeof preferences.language })}
               options={[
                 { value: 'zh-CN', label: '简体中文' },
                 { value: 'en-US', label: 'English' },
-                { value: 'system', label: '跟随系统' },
+                { value: 'system', label: uiEnglish ? 'Follow system' : '跟随系统' },
+              ]}
+            />
+          }
+        />
+        <SettingRow
+          label={uiEnglish ? 'Prompt language' : '提示词语言'}
+          desc={uiEnglish
+            ? 'Language of the built-in AI prompts (system prompt, mode instructions, summaries, subagents, tool descriptions). Independent of the interface language; replies always follow the language you write in.'
+            : 'AI 内置提示词（系统提示词、模式指令、摘要、子智能体、工具描述等）使用的语言，与界面语言无关；回复语言始终跟随你的提问语言。'}
+          right={
+            <SettingsSegmented
+              label={uiEnglish ? 'Prompt language' : '提示词语言'}
+              value={preferences.promptLanguage ?? 'zh-CN'}
+              onChange={(next) => savePreferences({ promptLanguage: next as UserPreferences['promptLanguage'] })}
+              options={[
+                { value: 'zh-CN', label: '中文' },
+                { value: 'en-US', label: 'English' },
               ]}
             />
           }
@@ -972,6 +1014,9 @@ export default function SettingsModal() {
           </div>
         )}
         {activeTab === 'claw' && <ClawChannelTab />}
+        {activeTab === 'simulation' && (
+          <ClientSimulationSection onOpenApiTab={() => setActiveTab('api')} />
+        )}
       </SettingsLayout>
     </SettingsQueryContext.Provider>
   )

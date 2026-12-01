@@ -35,7 +35,8 @@ const mockApi = {
 }
 vi.stubGlobal('window', { electronAPI: mockApi })
 
-import { useChatStore, reconcileInterruptedRuns, stopGitBranchPolling, trimHistoryForContext, compactToolResults, compactToolCallArgs, compactStoredToolCallArgs, estimateRequestViewHistoryTokens, buildWorkerHandoff, workerDispatchCapReached, sanitizeToolPairing, backfillRequestToolCallIds, generateSessionTitle, generateAiSessionTitle, estimateSessionHistoryTokens, estimateRequestMessageTokens, estimateContextTokens, DEFAULT_SESSION_TITLE, OFFICE_TOOL_RESULT_COMPACT, normalizeTodos, sessionLastUserActivity, isGhostSession, parseToolArguments, normalizeAskQuestionArgs, toolCallSignature, repeatCallVerdict, pruneRepeatState, noteRepeatResult, buildRepeatReminder, toRequestImages, pruneSupersededErrors, MCP_AND_SKILLS_GUIDELINES } from '@/stores/chatStore'
+import { useChatStore, reconcileInterruptedRuns, stopGitBranchPolling, trimHistoryForContext, compactToolResults, compactToolCallArgs, compactStoredToolCallArgs, estimateRequestViewHistoryTokens, buildWorkerHandoff, workerDispatchCapReached, sanitizeToolPairing, backfillRequestToolCallIds, generateSessionTitle, generateAiSessionTitle, estimateSessionHistoryTokens, estimateRequestMessageTokens, estimateContextTokens, DEFAULT_SESSION_TITLE, OFFICE_TOOL_RESULT_COMPACT, normalizeTodos, sessionLastUserActivity, isGhostSession, parseToolArguments, normalizeAskQuestionArgs, toolCallSignature, repeatCallVerdict, pruneRepeatState, noteRepeatResult, buildRepeatReminder, toRequestImages, pruneSupersededErrors, mcpAndSkillsGuidelines } from '@/stores/chatStore'
+import { setPromptLanguage } from '@/services/prompts'
 import type { ChatMessage, MessageAttachment, ApiConfigGroup } from '@/types'
 import { useUIStore } from '@/stores/uiStore'
 import { useConfigStore } from '@/stores/configStore'
@@ -2377,31 +2378,46 @@ describe('MCP 与技能安装指南（stable 提示词前缀）', () => {
   // 这段指南存在的意义：告诉模型本 IDE 自己的 MCP / 技能配置机制，防止它
   // 按 Claude Code 的惯例（claude mcp add / .claude.json / .claude/skills）
   // 把配置写进别的工具。任何一条关键约束被改没了，测试都应该报警。
+  const guidelines = () => mcpAndSkillsGuidelines()
   it('说明本 IDE 的 MCP 配置入口与格式', () => {
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('mcp_config.json')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('工作区根目录')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('所有项目可用')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('覆盖全局')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('"mcpServers"')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('serverUrl')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('bundled-node')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('mcp__<server>__<tool>')
+    expect(guidelines()).toContain('mcp_config.json')
+    expect(guidelines()).toContain('工作区根目录')
+    expect(guidelines()).toContain('所有项目可用')
+    expect(guidelines()).toContain('覆盖全局')
+    expect(guidelines()).toContain('"mcpServers"')
+    expect(guidelines()).toContain('serverUrl')
+    expect(guidelines()).toContain('bundled-node')
+    expect(guidelines()).toContain('mcp__<server>__<tool>')
   })
 
   it('明确禁止把配置写进 Claude Code 等外部工具', () => {
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('claude mcp add')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('~/.claude.json')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('.claude/')
+    expect(guidelines()).toContain('claude mcp add')
+    expect(guidelines()).toContain('~/.claude.json')
+    expect(guidelines()).toContain('.claude/')
   })
 
   it('说明技能只能装到本 IDE 的技能目录', () => {
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('.ourcode/skills')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('.claude/skills')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('SKILL.md')
+    expect(guidelines()).toContain('.ourcode/skills')
+    expect(guidelines()).toContain('.claude/skills')
+    expect(guidelines()).toContain('SKILL.md')
   })
 
   it('要求密钥只写配置文件、不落正文不提交', () => {
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('API Key')
-    expect(MCP_AND_SKILLS_GUIDELINES).toContain('不要提交进 git')
+    expect(guidelines()).toContain('API Key')
+    expect(guidelines()).toContain('不要提交进 git')
+  })
+
+  it('英文提示词下整段指南为英文且约束不丢', () => {
+    setPromptLanguage('en-US')
+    try {
+      const en = guidelines()
+      expect(en).not.toMatch(/[\u4e00-\u9fff]/)
+      expect(en).toContain('mcp_config.json')
+      expect(en).toContain('claude mcp add')
+      expect(en).toContain('.ourcode/skills')
+      expect(en).toContain('mcp__<server>__<tool>')
+    } finally {
+      setPromptLanguage('zh-CN')
+    }
   })
 })

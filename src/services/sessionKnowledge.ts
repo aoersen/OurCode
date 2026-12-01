@@ -13,6 +13,7 @@
  * so a referenced session can never flood the context window.
  */
 import type { ChatMessage, ChatSession } from '@/types'
+import { pickPrompt, promptLang } from '@/services/prompts'
 
 /** Tail messages pulled into a reference block / transcript. */
 export const MAX_REFERENCE_MESSAGES = 12
@@ -58,11 +59,22 @@ function renderMessage(m: ChatMessage, includeTools: boolean): string | null {
   const body = (m.content || '').trim()
   const toolNote =
     includeTools && (m.toolCalls?.length || 0) > 0
-      ? ` [调用了 ${m.toolCalls!.length} 个工具${m.toolCalls!.length > 3 ? `：${m.toolCalls!.slice(0, 3).map((c) => c.name).join('、')} 等` : `：${m.toolCalls!.map((c) => c.name).join('、')}`}]`
+      ? pickPrompt(
+          ` [调用了 ${m.toolCalls!.length} 个工具${m.toolCalls!.length > 3 ? `：${m.toolCalls!.slice(0, 3).map((c) => c.name).join('、')} 等` : `：${m.toolCalls!.map((c) => c.name).join('、')}`}]`,
+          ` [called ${m.toolCalls!.length} tools${m.toolCalls!.length > 3 ? `: ${m.toolCalls!.slice(0, 3).map((c) => c.name).join(', ')}, …` : `: ${m.toolCalls!.map((c) => c.name).join(', ')}`}]`,
+        )
       : ''
   if (!body && !toolNote) return null
-  const capped = body.length > MAX_MESSAGE_CHARS ? `${body.slice(0, MAX_MESSAGE_CHARS)}…(截断)` : body
-  return `${m.role === 'user' ? '用户' : m.role === 'assistant' ? '助手' : m.role}：${capped}${toolNote}`
+  const capped = body.length > MAX_MESSAGE_CHARS
+    ? `${body.slice(0, MAX_MESSAGE_CHARS)}…` + pickPrompt('(截断)', '(truncated)')
+    : body
+  const role = m.role === 'user'
+    ? pickPrompt('用户', 'User')
+    : m.role === 'assistant'
+      ? pickPrompt('助手', 'Assistant')
+      : m.role
+  const separator = promptLang() === 'en' ? ': ' : '：'
+  return `${role}${separator}${capped}${toolNote}`
 }
 
 /**
@@ -74,7 +86,10 @@ export function formatSessionTranscript(target: ChatSession, maxMessages = 20): 
   const lines = tail
     .map((m) => renderMessage(m, false))
     .filter((l): l is string => l !== null)
-  const head = `会话「${target.title}」(id: ${target.id}) 共 ${target.messages.length} 条消息，以下为最近 ${tail.length} 条：`
+  const head = pickPrompt(
+    `会话「${target.title}」(id: ${target.id}) 共 ${target.messages.length} 条消息，以下为最近 ${tail.length} 条：`,
+    `Session "${target.title}" (id: ${target.id}) has ${target.messages.length} messages; the most recent ${tail.length} follow:`,
+  )
   return [head, ...lines].join('\n')
 }
 
@@ -84,7 +99,10 @@ export function buildReferenceBlock(target: ChatSession): string {
   const lines = tail
     .map((m) => renderMessage(m, true))
     .filter((l): l is string => l !== null)
-  return `\n\n<referenced_session id="${target.id}" title="${target.title}">\n以下是引用会话「${target.title}」的最近消息转录（供参考，勿逐字复述）：\n${lines.join('\n')}\n</referenced_session>`
+  return `\n\n<referenced_session id="${target.id}" title="${target.title}">\n` + pickPrompt(
+    `以下是引用会话「${target.title}」的最近消息转录（供参考，勿逐字复述）：\n`,
+    `Recent messages quoted from session "${target.title}" (for reference; do not repeat them verbatim):\n`,
+  ) + `${lines.join('\n')}\n</referenced_session>`
 }
 
 export interface SessionKnowledgeHit {

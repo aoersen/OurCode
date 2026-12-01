@@ -1,6 +1,7 @@
 // IPC Channel Constants
 
 import { ModelParams } from './types'
+import { DEFAULT_CLIENT_SIMULATION_PRESET, getClientSimulationPreset } from './clientSimulation'
 
 export const IPC_CHANNELS = {
   // File System
@@ -192,6 +193,15 @@ export const DEFAULT_MODEL_PARAMS: ModelParams = {
 }
 
 // Default User Preferences
+const DEFAULT_SIMULATION_PRESET = (() => {
+  const preset = getClientSimulationPreset(DEFAULT_CLIENT_SIMULATION_PRESET)
+  return {
+    preset: DEFAULT_CLIENT_SIMULATION_PRESET,
+    userAgent: preset?.userAgent ?? '',
+    headers: { ...(preset?.headers ?? {}) },
+  }
+})()
+
 export const DEFAULT_PREFERENCES = {
   theme: 'light' as const,
   fontSize: 14,
@@ -201,10 +211,19 @@ export const DEFAULT_PREFERENCES = {
   showHiddenFiles: false,
   chatPosition: 'right' as const,
   language: 'system' as const,
+  /** Built-in prompt language — deliberately NOT coupled to the UI language.
+   *  Defaults to Chinese, the product's historical prompt language. */
+  promptLanguage: 'zh-CN' as const,
   chatHistoryEditMode: false,
   aiAutoMemory: true,
   llmResponseCache: true,
   anthropicPromptCache: true,
+  /** 客户端模拟（中转站兼容）：默认关闭；开启后按预设给每个模型请求附加
+   *  User-Agent / 请求头，让只放行编程客户端的中转站接受本工具。 */
+  clientSimulationEnabled: false,
+  clientSimulationPreset: DEFAULT_SIMULATION_PRESET.preset,
+  clientSimulationUserAgent: DEFAULT_SIMULATION_PRESET.userAgent,
+  clientSimulationHeaders: DEFAULT_SIMULATION_PRESET.headers as Record<string, string>,
   /** Model wire log: append one redacted JSONL line per request event under
    *  <userData>/wire-logs/<session>.jsonl — the replayable record used to
    *  debug agent turns (request bytes → retries → response bytes). */

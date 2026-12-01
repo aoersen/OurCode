@@ -23,8 +23,9 @@
 import type { ToolDefinition } from '@/services/tools/types'
 import { toWireToolName } from '@/services/tools/toolNames'
 import { isSkillEnabled } from '@/services/skills/skillRegistry'
-import { BUILTIN_SKILLS } from '@/services/skills/builtinSkills'
+import { getBuiltinSkills } from '@/services/skills/builtinSkills'
 import { useUIStore } from '@/stores/uiStore'
+import { pickPrompt, promptLang } from '@/services/prompts'
 
 /** Platform whose directory a skill was found in (import sources only). */
 export type SkillOrigin =
@@ -296,7 +297,7 @@ function dedupSkills(skills: SkillInfo[], projectOverGlobal: boolean): SkillInfo
  *  are always present and enabled. An on-disk skill of the same name overrides
  *  a built-in (see dedupSkills); deleting that override restores the built-in. */
 function builtinSkills(): SkillInfo[] {
-  return BUILTIN_SKILLS.map((b) => ({
+  return getBuiltinSkills().map((b) => ({
     name: b.name,
     description: b.description,
     source: 'global' as const,
@@ -379,7 +380,7 @@ export async function listSkills(force = false, rootOverride?: string, includeDi
   // Before a workspace is opened (root ''), scanning the fake `/.claude/skills`
   // style paths would hit the main-process path allowlist and log errors.
   if (root) dirs.push(...projectSkillDirs(root))
-  return cachedDiscover(`root:${root}:${includeDisabled}`, dirs, includeDisabled, force, true)
+  return cachedDiscover(`root:${root}:${includeDisabled}:${promptLang()}`, dirs, includeDisabled, force, true)
 }
 
 /**
@@ -398,7 +399,7 @@ export async function listAllSkills(force = false, includeDisabled = true): Prom
   const dirs = await globalSkillDirs()
   for (const r of roots) dirs.push(...projectSkillDirs(r))
   const rootsKey = roots.sort().join('|')
-  return cachedDiscover(`all:${rootsKey}:${includeDisabled}`, dirs, includeDisabled, force, false)
+  return cachedDiscover(`all:${rootsKey}:${includeDisabled}:${promptLang()}`, dirs, includeDisabled, force, false)
 }
 
 /**
@@ -457,8 +458,12 @@ export async function buildSkillIndex(rootOverride?: string): Promise<string> {
   // a skill named `stitch::code-to-design` is exposed as the provider-legal
   // `skill__stitch__code-to-design` (see tools/toolNames.ts). Showing the raw
   // name here invites a tool call the provider never declared.
-  const lines = skills.map((s) => `- ${toWireToolName(`skill__${s.name}`)}: ${s.description || '(无描述)'}`)
-  return `\n\n<available_skills>\n以下技能可用。当任务涉及某项技能时，调用下表中对应的工具（行首即工具名）加载其完整说明，并严格遵循其中的步骤。\n${lines.join('\n')}\n</available_skills>`
+  const lines = skills.map((s) => `- ${toWireToolName(`skill__${s.name}`)}: ${s.description || pickPrompt('(无描述)', '(no description)')}`)
+  const header = pickPrompt(
+    '以下技能可用。当任务涉及某项技能时，调用下表中对应的工具（行首即工具名）加载其完整说明，并严格遵循其中的步骤。',
+    'The following skills are available. When a task involves a skill, call the matching tool from the list below (the leading token is the tool name) to load its full instructions and follow them exactly.',
+  )
+  return `\n\n<available_skills>\n${header}\n${lines.join('\n')}\n</available_skills>`
 }
 
 /** Full skill content (frontmatter stripped) for the skill__<name> tool result */
@@ -467,7 +472,10 @@ export async function loadSkillContent(name: string, rootOverride?: string): Pro
   const skill = skills.find((s) => s.name === name)
   if (!skill) return null
   const parsed = parseSkillFrontmatter(skill.content, skill.name)
-  return `# 技能: ${skill.name}\n\n${parsed.description ? `> ${parsed.description}\n\n` : ''}${parsed.body.trim()}`
+  return pickPrompt(
+    `# 技能: ${skill.name}\n\n`,
+    `# Skill: ${skill.name}\n\n`,
+  ) + `${parsed.description ? `> ${parsed.description}\n\n` : ''}${parsed.body.trim()}`
 }
 
 /** Dynamic tool definitions: one skill__<name> tool per discovered skill */
@@ -477,7 +485,10 @@ export async function toSkillToolDefinitions(force = false, rootOverride?: strin
     type: 'function' as const,
     function: {
       name: `skill__${s.name}`,
-      description: `[技能] ${s.description || s.name}。调用后返回该技能的完整说明，请严格遵循其中步骤完成任务。`,
+      description: pickPrompt(
+        `[技能] ${s.description || s.name}。调用后返回该技能的完整说明，请严格遵循其中步骤完成任务。`,
+        `[Skill] ${s.description || s.name}. Calling this returns the skill's full instructions; follow its steps exactly to complete the task.`,
+      ),
       parameters: { type: 'object', properties: {} },
     },
   }))

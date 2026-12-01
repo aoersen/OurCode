@@ -25,7 +25,9 @@ import { isCompanySession, evaluateCompanyToolCall } from '@/services/permission
 import { buildSkillIndex, listSkills } from '@/services/skills/skillManager'
 import { loadAgentDefinition, SubagentGuard, resolveAllowedRoot, failClosedDefinition, isGenericAgentDefinition } from '@/services/subagents/subagentDefinitions'
 import { subagentStatusLabel, mergeWriteScopes, resolveSubagentModel, sanitizeModelName } from '@/services/subagents/subagentReport'
-import { useChatStore, setWireContextForRun, MCP_AND_SKILLS_GUIDELINES } from '@/stores/chatStore'
+import { useChatStore, setWireContextForRun, mcpAndSkillsGuidelines } from '@/stores/chatStore'
+import { pickPrompt, promptLang } from '@/services/prompts'
+import { inboundSenderTitle } from '@/utils/inboundMessage'
 import { useConfigStore } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { getFileContent } from '@/editor/modelRegistry'
@@ -96,11 +98,19 @@ export interface SubAgentOptions {
 async function buildSubSystemPrompt(opts: SubAgentOptions, defSystemPrompt: string): Promise<string> {
   const rootPath = opts.projectPath
   let prompt = defSystemPrompt
-  prompt += `\n\n<subagent_environment>
+  const date = new Date().toLocaleDateString(promptLang() === 'en' ? 'en-US' : 'zh-CN')
+  prompt += pickPrompt(
+    `\n\n<subagent_environment>
 工作区路径: ${rootPath || '(无)'}
 平台: ${navigator.platform}
-当前日期: ${new Date().toLocaleDateString()}
-</subagent_environment>`
+当前日期: ${date}
+</subagent_environment>`,
+    `\n\n<subagent_environment>
+Workspace path: ${rootPath || '(none)'}
+Platform: ${navigator.platform}
+Current date: ${date}
+</subagent_environment>`,
+  )
 
   // Current open file (live from the editor model), so the subagent can work
   // on what the user is looking at
@@ -118,14 +128,22 @@ async function buildSubSystemPrompt(opts: SubAgentOptions, defSystemPrompt: stri
 
   // 与主会话一致：MCP / 技能安装必须走本 IDE 的配置机制，防止子 Agent
   // 把配置写进 Claude Code 等外部工具。
-  prompt += MCP_AND_SKILLS_GUIDELINES
+  prompt += mcpAndSkillsGuidelines()
 
-  prompt += `\n\n<subagent_rules>
+  prompt += pickPrompt(
+    `\n\n<subagent_rules>
 - 自主完成任务：使用工具（读取/搜索/编辑文件、执行命令）推进，不要向用户请求确认。
 - 不要调用 submit_plan、ask_user_question、manage_todo、run_subagent 等控制类工具。
 - 修改文件时用 edit_file 尽量精确，不要破坏无关代码。
 - 任务完成后，以简洁的结构化摘要报告：完成了什么、修改了哪些文件、遗留问题。报告不超过 8 行，只写结论与关键事实，不要复述过程。
-</subagent_rules>`
+</subagent_rules>`,
+    `\n\n<subagent_rules>
+- Complete the task autonomously: make progress with tools (read/search/edit files, run commands) and do not ask the user for confirmation.
+- Do not call control-plane tools such as submit_plan, ask_user_question, manage_todo, or run_subagent.
+- Prefer precise edit_file changes; do not break unrelated code.
+- When done, report a concise structured summary: what you completed, which files you changed, and any remaining issues. Keep the report within 8 lines — conclusions and key facts only, no process narration.
+</subagent_rules>`,
+  )
   return prompt
 }
 
@@ -156,7 +174,7 @@ export async function runSubAgent(opts: SubAgentOptions): Promise<string> {
     : session?.workerRole
       ? (() => {
           const lastUser = [...(session.messages || [])].reverse().find((m) => m.role === 'user')
-          const senderTitle = /^\[来自会话「(.+?)」的会话间消息\]/.exec(lastUser?.content || '')?.[1]
+          const senderTitle = inboundSenderTitle(lastUser?.content || '')
           const all = useChatStore.getState().sessions
           const byTitle = senderTitle
             ? all.find((x) => x.title === senderTitle && x.targetMode === true && !x.workerRole)

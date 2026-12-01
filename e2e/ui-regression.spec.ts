@@ -103,7 +103,7 @@ test('tool panels live in Settings; top-left keeps office + settings entries', a
     await expect(win.locator('h2:has-text("项目列表")').first()).toBeVisible({ timeout: 5000 })
 
     await settingsIcon.click()
-    for (const label of ['Agent 任务', '使用统计', '技能', 'MCP 服务器', '渠道接入']) {
+    for (const label of ['Agent 任务', '使用统计', '技能', 'MCP 服务器', '渠道接入', '模拟']) {
       await expect(win.locator('button[role="tab"]', { hasText: label }).first()).toBeVisible({ timeout: 5000 })
     }
     // 代码管理 / 文件变更跟随项目，不再出现在设置里

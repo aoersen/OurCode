@@ -5,6 +5,7 @@
 import { loadIgnorePatterns, isIgnoredPath } from './context'
 import { readFileWithTrust, isUntrustedError } from '@/utils/fileTrust'
 import { BINARY_FILE_RE, looksBinaryText } from './binary'
+import { pickPrompt } from '@/services/prompts'
 import { getActiveToolContext } from './ToolExecutor'
 import { registerShellRun, unregisterShellRun } from './shellRuns'
 import { v4 as uuidv4 } from 'uuid'
@@ -973,9 +974,15 @@ async function extractWithLLM(url: string, prompt: string, pageText: string, ses
   }
 
   const INPUT_MAX = 15 * 1024
-  const system =
+  const system = pickPrompt(
     '你是网页内容提取助手。只根据提供的网页原文回答用户的具体问题，不要编造原文中没有的信息；' +
-    '原文中找不到答案时如实说明。用中文回答，保持简洁。'
+      '原文中找不到答案时如实说明。用中文回答，保持简洁。',
+    'You extract content from web pages. Answer the user\'s specific question using only the provided page text; never invent information that is not there, and say so honestly when the answer is missing. Reply in the language of the question, and keep it concise.',
+  )
+  const userContent = pickPrompt(
+    `网页 URL: ${url}\n问题: ${prompt}\n\n网页原文（前 ${INPUT_MAX} 字符）:\n${pageText.slice(0, INPUT_MAX)}`,
+    `Page URL: ${url}\nQuestion: ${prompt}\n\nPage text (first ${INPUT_MAX} characters):\n${pageText.slice(0, INPUT_MAX)}`,
+  )
   let extracted = ''
   try {
     for await (const chunk of sendLLMRequest(
@@ -983,10 +990,7 @@ async function extractWithLLM(url: string, prompt: string, pageText: string, ses
         model,
         messages: [
           { role: 'system', content: system },
-          {
-            role: 'user',
-            content: `网页 URL: ${url}\n问题: ${prompt}\n\n网页原文（前 ${INPUT_MAX} 字符）:\n${pageText.slice(0, INPUT_MAX)}`,
-          },
+          { role: 'user', content: userContent },
         ],
         stream: false,
         temperature: 0,
@@ -1008,7 +1012,7 @@ async function extractWithLLM(url: string, prompt: string, pageText: string, ses
   if (!answer) {
     return `Content of ${url}:\n\n${pageText.slice(0, 8000)}`
   }
-  return `回答（由 AI 从 ${url} 提取）:\n\n${answer}`
+  return pickPrompt(`回答（由 AI 从 ${url} 提取）:\n\n${answer}`, `Answer (extracted by AI from ${url}):\n\n${answer}`)
 }
 
 function formatSize(bytes: number): string {

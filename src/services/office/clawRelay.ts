@@ -10,6 +10,7 @@
  * 只在 office 窗口初始化（App.tsx 按 IS_OFFICE 调用）。
  */
 import { useChatStore } from '@/stores/chatStore'
+import { stripInboundHeader } from '@/utils/inboundMessage'
 import type { OfficeActivitySnapshot, OfficeInstructionRequest, OfficeInstructionResult, OfficeSnapshot } from '@/types'
 
 const SNAPSHOT_PUSH_DELAY_MS = 800 // 变更后节流推送间隔
@@ -33,7 +34,7 @@ export function buildOfficeSnapshot(): OfficeSnapshot {
     .map((s) => {
       const lastInbound = [...s.messages].reverse().find((m) => m.role === 'user')
       const task = lastInbound
-        ? lastInbound.content.replace(/^\[来自会话「.+?」的会话间消息\]\n\n?/, '').slice(0, 80)
+        ? stripInboundHeader(lastInbound.content).slice(0, 80)
         : '待命中 · 等待总监派发'
       return {
         sessionId: s.id,

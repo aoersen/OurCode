@@ -12,15 +12,16 @@
  */
 import type { ChatMessage, ChatSession, SubAgentProgress } from '@shared/types'
 import { DEFAULT_SESSION_TITLE } from '@shared/constants'
+import { INBOUND_RE, INBOUND_RE as INBOUND_HEADER_RE } from '@/utils/inboundMessage'
 import { roleLabel, roleGroup } from './mapping'
 import type { RoleGroup } from './mapping'
 
 /** 会话间消息前缀（与 chatStore.receiveInboundMessage / OfficeStream 同源）。 */
-export const INBOUND_RE = /^\[来自会话「(.+?)」的会话间消息\]\n\n?/
+export { INBOUND_RE } from '@/utils/inboundMessage'
 
 /** 总监会话里的真实用户消息 = 一次工作要求；员工回报带会话间前缀，不算。 */
 export function isUserRequestMessage(m: ChatMessage): boolean {
-  return m.role === 'user' && !INBOUND_RE.test(m.content)
+  return m.role === 'user' && !INBOUND_HEADER_RE.test(m.content)
 }
 
 export type RoleActivityStatus = 'running' | 'done' | 'failed' | 'pending'

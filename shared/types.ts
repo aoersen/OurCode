@@ -511,6 +511,10 @@ export interface UserPreferences {
   chatPosition: 'right' | 'bottom'
   /** 'system' follows the OS locale (zh-* → zh-CN, otherwise en-US) */
   language: 'zh-CN' | 'en-US' | 'system'
+  /** Language of the built-in AI prompt stack (system prompts, mode
+   *  instructions, summaries, subagents). Independent of `language`: a Chinese
+   *  UI can run English prompts and vice versa. */
+  promptLanguage: 'zh-CN' | 'en-US'
   /** When enabled the chat history becomes editable: edit messages, drag to
    *  reorder, and batch-delete. Off by default so history can't be mangled
    *  by an accidental drag. */
@@ -525,6 +529,16 @@ export interface UserPreferences {
   /** Send Anthropic prompt-caching cache_control breakpoints (system/tools/
    *  mid-conversation) so repeated reads are billed at the cached rate. */
   anthropicPromptCache: boolean
+  /** 客户端模拟（中转站兼容）：把模型请求伪装成白名单里的编程客户端。
+   *  开启后，所有模型请求（对话、子智能体、摘要、模型列表、连接测试）在
+   *  llmFetch 出口统一附加模拟的 User-Agent 与请求头。默认关闭。 */
+  clientSimulationEnabled?: boolean
+  /** 模拟客户端预设 id（见 shared/clientSimulation.ts 的 CLIENT_SIMULATION_PRESETS）。 */
+  clientSimulationPreset?: string
+  /** 模拟使用的 User-Agent；空串表示不修改 UA。 */
+  clientSimulationUserAgent?: string
+  /** 模拟附加请求头（Header: Value），与 User-Agent 一起注入。鉴权/传输头不可覆盖。 */
+  clientSimulationHeaders?: Record<string, string>
   /** Extend Anthropic prompt-cache breakpoints to a 1-hour TTL (cache_control
    *  { type: 'ephemeral', ttl: '1h' }) instead of the default 5 minutes — long
    *  agent runs keep their prefix cached across slow tool rounds. Only models

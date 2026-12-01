@@ -12,6 +12,8 @@
 // adapters use: ok / status / statusText / headers.get / text() / json() /
 // arrayBuffer() / body (a ReadableStream for streaming responses).
 
+import { applyClientSimulationHeaders } from './clientSimulation'
+
 export interface LlmFetchResponse {
   ok: boolean
   status: number
@@ -124,6 +126,10 @@ function nativeFetch(url: string, init: LlmFetchInit): Promise<LlmFetchResponse>
 }
 
 export function llmFetch(url: string, init: LlmFetchInit = {}, options: LlmFetchOptions = {}): Promise<LlmFetchResponse> {
+  // 客户端模拟：在唯一的 LLM 请求出口统一附加伪装头 —— 对话、子智能体、摘要、
+  // 模型列表、连接测试以及后续新增的 adapter 都不会漏。关闭时原样透传。
+  init = { ...init, headers: applyClientSimulationHeaders(init.headers) }
+
   const api = getElectronApi()
   if (!api || typeof api.llmHttp !== 'function') {
     return nativeFetch(url, init)

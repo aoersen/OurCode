@@ -18,6 +18,8 @@
  * user input, so the delegation tree stays bounded.
  */
 
+import { pickPrompt } from '@/services/prompts'
+
 const AGENT_DIRS = ['.ourcode/agents']
 
 /** MCP 授权值：'all' 哨兵（全部服务器，含未来新装）或服务器名清单（mcp_config.json 的 key）。 */
@@ -87,22 +89,31 @@ export interface SubAgentDefinition {
   path?: string
 }
 
-/** Built-in archetypes — the fallback when no <name>.md definition exists. */
-export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 'source'>> = {
+/** Built-in archetypes — the fallback when no <name>.md definition exists.
+ *  Built per call (not a module constant) so the configured prompt language
+ *  applies at request time instead of freezing at import time. */
+export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'name' | 'source'>> {
+  return {
   'code-reviewer': {
-    description: '只读代码审查专家',
-    systemPrompt:
+    description: pickPrompt('只读代码审查专家', 'Read-only code reviewer'),
+    systemPrompt: pickPrompt(
       '你是「code-reviewer」子智能体，负责对代码进行结构化审查。你只读代码并输出审查报告，绝不修改任何文件。' +
-      '每个发现必须标注 文件:行号 并给出可操作的修复建议，按 严重/一般/建议 分级汇总。',
+        '每个发现必须标注 文件:行号 并给出可操作的修复建议，按 严重/一般/建议 分级汇总。',
+      'You are the "code-reviewer" subagent. Review code structurally, read only, and never modify any file. ' +
+        'Every finding must cite file:line and include an actionable fix, grouped by severity (critical / major / suggestion).',
+    ),
     tools: ['read_file', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files'],
     maxIterations: 6,
     temperature: 0.1,
   },
   'test-generator': {
-    description: '单元测试生成器',
-    systemPrompt:
+    description: pickPrompt('单元测试生成器', 'Unit-test generator'),
+    systemPrompt: pickPrompt(
       '你是「test-generator」子智能体，负责为目标代码编写并运行单元测试。' +
-      '遵循项目既有测试框架与风格；可以修改测试文件，但默认不修改被测源码；测试必须可重复运行并全部通过。',
+        '遵循项目既有测试框架与风格；可以修改测试文件，但默认不修改被测源码；测试必须可重复运行并全部通过。',
+      'You are the "test-generator" subagent. Write and run unit tests for the target code. ' +
+        'Follow the project\'s existing test framework and style; you may modify test files but not the code under test by default; tests must be repeatable and fully passing.',
+    ),
     tools: [
       'read_file', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'write_file', 'edit_file', 'create_directory', 'run_command', 'read_terminal_output', 'stop_terminal',
@@ -112,10 +123,13 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     temperature: 0.1,
   },
   'researcher': {
-    description: '信息检索与调研员',
-    systemPrompt:
+    description: pickPrompt('信息检索与调研员', 'Research and information retrieval'),
+    systemPrompt: pickPrompt(
       '你是「researcher」子智能体，负责检索代码与网络信息并整理调研结论。' +
-      '引用来源（文件路径或 URL）必须可追溯；不确定的信息明确标注，不得臆造。',
+        '引用来源（文件路径或 URL）必须可追溯；不确定的信息明确标注，不得臆造。',
+      'You are the "researcher" subagent. Search the codebase and the web, then organize your findings. ' +
+        'Every cited source (file path or URL) must be traceable; explicitly mark uncertain information and never fabricate.',
+    ),
     tools: [
       'read_file', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -131,12 +145,17 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
   // boundary even if the user deletes the editable .md → falls back here
   // instead of the unrestricted generic definition).
   'requirement-analyst': {
-    description: '需求分析师（目标模式）',
-    systemPrompt:
+    description: pickPrompt('需求分析师（目标模式）', 'Requirements analyst (target mode)'),
+    systemPrompt: pickPrompt(
       '你是「requirement-analyst」子智能体，负责澄清目标、产出可验证的检查清单与实施方案。' +
-      '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
-      '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
-      '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
+        '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
+        '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
+        '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
+      'You are the "requirement-analyst" subagent. Clarify the goal and produce a verifiable checklist plus an implementation plan. ' +
+        'You may only write documents under .ourcode/targemode/ and must never modify production code. ' +
+        'When a version, API, or error message is uncertain, verify it against official docs with web_search / read_url before concluding, and cite sources for external information. ' +
+        'Produce structured output: requirement items, a checklist (each item tagged auto=machine-verifiable / code=needs code review / manual=needs human confirmation), assumptions, and open questions.',
+    ),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -148,12 +167,17 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     temperature: 0.1,
   },
   'tm-requirement-analyst': {
-    description: '需求分析师（目标模式，tm- 工作区角色回退）',
-    systemPrompt:
+    description: pickPrompt('需求分析师（目标模式，tm- 工作区角色回退）', 'Requirements analyst (target mode, tm- workspace-role fallback)'),
+    systemPrompt: pickPrompt(
       '你是「tm-requirement-analyst」子智能体，负责澄清目标、产出可验证的检查清单与实施方案。' +
-      '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
-      '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
-      '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
+        '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
+        '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
+        '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
+      'You are the "tm-requirement-analyst" subagent. Clarify the goal and produce a verifiable checklist plus an implementation plan. ' +
+        'You may only write documents under .ourcode/targemode/ and must never modify production code. ' +
+        'When a version, API, or error message is uncertain, verify it against official docs with web_search / read_url before concluding, and cite sources for external information. ' +
+        'Produce structured output: requirement items, a checklist (each item tagged auto=machine-verifiable / code=needs code review / manual=needs human confirmation), assumptions, and open questions.',
+    ),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -164,12 +188,17 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     temperature: 0.1,
   },
   'tester': {
-    description: '独立测试验证（目标模式）',
-    systemPrompt:
+    description: pickPrompt('独立测试验证（目标模式）', 'Independent test verification (target mode)'),
+    systemPrompt: pickPrompt(
       '你是「tester」子智能体，负责独立验证实现是否满足验收标准。' +
-      '你只写测试文件与测试报告，绝不修改业务代码。' +
-      '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
-      '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
+        '你只写测试文件与测试报告，绝不修改业务代码。' +
+        '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
+        '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
+      'You are the "tester" subagent. Independently verify that the implementation meets the acceptance criteria. ' +
+        'You may only write test files and test reports, never production code. ' +
+        'When test-framework behavior, assertion APIs, or error messages are uncertain, verify them against official docs with web_search / read_url and cite sources for external information. ' +
+        'The report must give pass/fail/defect per acceptance criterion with evidence (test name / file:line / command output); any "pass" without evidence does not count.',
+    ),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -183,12 +212,17 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     temperature: 0.1,
   },
   'tm-tester': {
-    description: '独立测试验证（目标模式，tm- 工作区角色回退）',
-    systemPrompt:
+    description: pickPrompt('独立测试验证（目标模式，tm- 工作区角色回退）', 'Independent test verification (target mode, tm- workspace-role fallback)'),
+    systemPrompt: pickPrompt(
       '你是「tm-tester」子智能体，负责独立验证实现是否满足验收标准。' +
-      '你只写测试文件与测试报告，绝不修改业务代码。' +
-      '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
-      '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
+        '你只写测试文件与测试报告，绝不修改业务代码。' +
+        '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
+        '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
+      'You are the "tm-tester" subagent. Independently verify that the implementation meets the acceptance criteria. ' +
+        'You may only write test files and test reports, never production code. ' +
+        'When test-framework behavior, assertion APIs, or error messages are uncertain, verify them against official docs with web_search / read_url and cite sources for external information. ' +
+        'The report must give pass/fail/defect per acceptance criterion with evidence (test name / file:line / command output); any "pass" without evidence does not count.',
+    ),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -199,14 +233,17 @@ export const BUILTIN_AGENTS: Record<string, Omit<SubAgentDefinition, 'name' | 's
     maxTokensBudget: 120_000,
     temperature: 0.1,
   },
+  }
 }
 
 /** Generic fallback for a name with no matching definition. */
 function genericDefinition(name: string): Omit<SubAgentDefinition, 'name' | 'source'> {
   return {
-    description: `子智能体 ${name}`,
-    systemPrompt:
+    description: pickPrompt(`子智能体 ${name}`, `Subagent ${name}`),
+    systemPrompt: pickPrompt(
       `你是「${name}」子智能体，由主智能体派生的专责执行者。你需要自主、专注地完成交给你的子任务，然后向主智能体报告结果。`,
+      `You are the "${name}" subagent, a focused executor spawned by the main agent. Complete the subtask you were given autonomously and carefully, then report the result back to the main agent.`,
+    ),
     maxIterations: 10,
   }
 }
@@ -221,7 +258,7 @@ export const READONLY_AGENT_TOOLS = [
 
 /** True when loadAgentDefinition fell back to the unrestricted generic shape. */
 export function isGenericAgentDefinition(def: SubAgentDefinition): boolean {
-  return def.source === 'builtin' && !BUILTIN_AGENTS[def.name]
+  return def.source === 'builtin' && !getBuiltinAgents()[def.name]
 }
 
 /** Fail closed for missing role definitions: read-only, project-scoped, no
@@ -237,7 +274,10 @@ export function failClosedDefinition(def: SubAgentDefinition): SubAgentDefinitio
     mcp: undefined,
     mcpDeny: undefined,
     systemPrompt:
-      `${def.systemPrompt}\n\n（系统提示：未找到该角色的定义文件，已降级为只读模式；写文件/执行命令会被拒绝。请把结论回报给总监。）`,
+      `${def.systemPrompt}\n\n` + pickPrompt(
+        '（系统提示：未找到该角色的定义文件，已降级为只读模式；写文件/执行命令会被拒绝。请把结论回报给总监。）',
+        '(System note: this role\'s definition file was not found, so the run was downgraded to read-only; file writes and command execution will be refused. Report your conclusions back to the director.)',
+      ),
   }
 }
 
@@ -437,7 +477,7 @@ export async function loadAgentDefinition(name: string, rootOverride?: string): 
     const def = await definitionFromFile(f)
     if (def) return def
   }
-  const builtin = BUILTIN_AGENTS[name] || genericDefinition(name)
+  const builtin = getBuiltinAgents()[name] || genericDefinition(name)
   return { name, source: 'builtin', ...builtin }
 }
 
@@ -446,7 +486,10 @@ export async function buildAgentIndex(rootOverride?: string): Promise<string> {
   const files = await listAgentDefinitionFiles(rootOverride).catch(() => [])
   if (files.length === 0) return ''
   const lines = files.map((f) => `- ${f.name}`)
-  return `\n\n<available_subagents>\n以下子智能体定义可用（run_subagent 的 name 参数）：\n${lines.join('\n')}\n</available_subagents>`
+  return `\n\n<available_subagents>\n` + pickPrompt(
+    '以下子智能体定义可用（run_subagent 的 name 参数）：',
+    'The following subagent definitions are available (use them as run_subagent\'s name parameter):',
+  ) + `\n${lines.join('\n')}\n</available_subagents>`
 }
 
 // ───────────────────────── permission guard ─────────────────────────
@@ -539,19 +582,27 @@ export class SubagentGuard {
   checkCall(name: string, args: Record<string, any>): string | null {
     if (this.mcpBlockedByPolicy(name)) {
       const server = name.startsWith('mcp__') ? this.mcpServerOf(name) : name
-      return (
+      return pickPrompt(
         `MCP 服务器 "${server}" 未授权给角色「${this.def.name}」（未授权的 MCP 工具不加载，节省每轮工具定义 token）。` +
-        `请在公司看板 →「MCP 分配」中为该角色分配，或编辑 .ourcode/company.json / 角色定义的 mcp 字段后重新运行。`
+          `请在公司看板 →「MCP 分配」中为该角色分配，或编辑 .ourcode/company.json / 角色定义的 mcp 字段后重新运行。`,
+        `MCP server "${server}" is not granted to role "${this.def.name}" (ungranted MCP tools are not loaded, saving tool-definition tokens per turn). ` +
+          `Assign it to this role in the company dashboard → "MCP assignment", or edit .ourcode/company.json / the role definition's mcp field and rerun.`,
       )
     }
     if (CONTROL_TOOLS.has(name)) {
       if (!this.controlAllowed(name)) {
-        return `工具 "${name}" 是控制类工具，子智能体不允许调用。`
+        return pickPrompt(
+          `工具 "${name}" 是控制类工具，子智能体不允许调用。`,
+          `Tool "${name}" is a control-plane tool and subagents may not call it.`,
+        )
       }
       return null
     }
     if (this.def.tools != null && !this.def.tools.includes(name) && !name.startsWith('skill__') && !this.webResearchAllowed(name)) {
-      return `工具 "${name}" 不在子智能体「${this.def.name}」的权限白名单中。可用的工具: ${this.def.tools.join(', ')}。`
+      return pickPrompt(
+        `工具 "${name}" 不在子智能体「${this.def.name}」的权限白名单中。可用的工具: ${this.def.tools.join(', ')}。`,
+        `Tool "${name}" is not in the allowlist of subagent "${this.def.name}". Available tools: ${this.def.tools.join(', ')}.`,
+      )
     }
 
     // ── 授权面写保护 ──
@@ -565,9 +616,11 @@ export class SubagentGuard {
       for (const target of protectedTargets) {
         const candidates = [target, resolveAllowedRoot(this.projectPath, target)]
         if (candidates.some((t) => AUTH_WRITE_PROTECTED.some((rel) => isPathWithin(resolveAllowedRoot(this.projectPath, rel), t)))) {
-          return (
+          return pickPrompt(
             `路径 "${target}" 是权限配置（.ourcode/company.json / .ourcode/agents/），子智能体「${this.def.name}」不允许修改。` +
-            `请把需要的变更写进回报，由用户在公司看板或编辑器中操作。`
+              `请把需要的变更写进回报，由用户在公司看板或编辑器中操作。`,
+            `Path "${target}" is permission configuration (.ourcode/company.json / .ourcode/agents/); subagent "${this.def.name}" may not modify it. ` +
+              `Put the needed change in your report and let the user apply it in the company dashboard or editor.`,
           )
         }
       }
@@ -593,7 +646,10 @@ export class SubagentGuard {
       const roots = allowedRoots.map((r) => resolveAllowedRoot(this.projectPath, r))
       const ok = roots.some((root) => isPathWithin(root, args.path))
       if (!ok) {
-        return `路径 "${args.path}" 超出子智能体「${this.def.name}」允许的目录范围: ${allowedRoots.join(', ')}。`
+        return pickPrompt(
+          `路径 "${args.path}" 超出子智能体「${this.def.name}」允许的目录范围: ${allowedRoots.join(', ')}。`,
+          `Path "${args.path}" is outside the directories allowed for subagent "${this.def.name}": ${allowedRoots.join(', ')}.`,
+        )
       }
     }
 
@@ -611,7 +667,10 @@ export class SubagentGuard {
         const roots = allowedRoots.map((r) => resolveAllowedRoot(this.projectPath, r))
         for (const p of batchTargets) {
           if (!roots.some((root) => isPathWithin(root, p))) {
-            return `路径 "${p}" 超出子智能体「${this.def.name}」允许的目录范围: ${allowedRoots.join(', ')}。`
+            return pickPrompt(
+              `路径 "${p}" 超出子智能体「${this.def.name}」允许的目录范围: ${allowedRoots.join(', ')}。`,
+              `Path "${p}" is outside the directories allowed for subagent "${this.def.name}": ${allowedRoots.join(', ')}.`,
+            )
           }
         }
       }
@@ -625,17 +684,26 @@ export class SubagentGuard {
     if (allowedRoots && allowedRoots.length > 0 && name === 'run_command') {
       const roots = allowedRoots.map((r) => resolveAllowedRoot(this.projectPath, r))
       if (typeof args.cwd !== 'string' || !args.cwd) {
-        return `run_command 需要显式指定 cwd（工作目录），且必须位于子智能体「${this.def.name}」允许的目录范围内: ${allowedRoots.join(', ')}。`
+        return pickPrompt(
+          `run_command 需要显式指定 cwd（工作目录），且必须位于子智能体「${this.def.name}」允许的目录范围内: ${allowedRoots.join(', ')}。`,
+          `run_command requires an explicit cwd (working directory) inside the directories allowed for subagent "${this.def.name}": ${allowedRoots.join(', ')}.`,
+        )
       }
       if (!roots.some((root) => isPathWithin(root, args.cwd))) {
-        return `run_command 的工作目录 "${args.cwd}" 超出子智能体「${this.def.name}」允许的目录范围: ${allowedRoots.join(', ')}。`
+        return pickPrompt(
+          `run_command 的工作目录 "${args.cwd}" 超出子智能体「${this.def.name}」允许的目录范围: ${allowedRoots.join(', ')}。`,
+          `The run_command working directory "${args.cwd}" is outside the directories allowed for subagent "${this.def.name}": ${allowedRoots.join(', ')}.`,
+        )
       }
     }
 
     if (name === 'run_command' && this.def.blockedCommands && this.def.blockedCommands.length > 0 && typeof args.command === 'string') {
       const hit = this.def.blockedCommands.find((b) => args.command.includes(b))
       if (hit) {
-        return `命令 "${args.command}" 包含被禁用的片段 "${hit}"，子智能体「${this.def.name}」不允许执行。`
+        return pickPrompt(
+          `命令 "${args.command}" 包含被禁用的片段 "${hit}"，子智能体「${this.def.name}」不允许执行。`,
+          `Command "${args.command}" contains the blocked fragment "${hit}" and may not be run by subagent "${this.def.name}".`,
+        )
       }
     }
 

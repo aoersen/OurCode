@@ -9,6 +9,7 @@
 import { create } from 'zustand'
 import { Memory } from '@/types'
 import { sendLLMRequest } from '@/services/llm/LLMClient'
+import { pickPrompt } from '@/services/prompts'
 import { useConfigStore } from './configStore'
 
 interface MemoryState {
@@ -33,12 +34,22 @@ interface MemoryState {
 }
 
 /** System prompt for the memory-condensation helper request */
-const CONDENSE_SYSTEM_PROMPT = [
-  '你是一个记忆浓缩助手。用户从对话中点选了「记住」，希望把这段对话沉淀为长期记忆。',
-  '请把对话内容浓缩成 1~3 条精炼、具体、可长期复用的记忆（每条一行，用 - 开头）。',
-  '重点提炼：用户的偏好、技术决策、项目约定、已确认的经验教训等。',
-  '不要客套，不要重复对话中的废话，只输出记忆条目本身。',
-].join('\n')
+function condenseSystemPrompt(): string {
+  return pickPrompt(
+    [
+      '你是一个记忆浓缩助手。用户从对话中点选了「记住」，希望把这段对话沉淀为长期记忆。',
+      '请把对话内容浓缩成 1~3 条精炼、具体、可长期复用的记忆（每条一行，用 - 开头）。',
+      '重点提炼：用户的偏好、技术决策、项目约定、已确认的经验教训等。',
+      '不要客套，不要重复对话中的废话，只输出记忆条目本身。',
+    ].join('\n'),
+    [
+      'You distill long-term memories. The user clicked "Remember" on a conversation snippet and wants it preserved as long-term memory.',
+      'Condense it into 1-3 precise, specific, reusable memories (one line each, each starting with -).',
+      'Focus on: user preferences, technical decisions, project conventions, confirmed lessons learned.',
+      'No pleasantries, no filler from the conversation — output only the memory entries. Write them in the language of the conversation.',
+    ].join('\n'),
+  )
+}
 
 export const useMemoryStore = create<MemoryState>((set, get) => ({
   memories: [],
@@ -109,7 +120,7 @@ export const useMemoryStore = create<MemoryState>((set, get) => ({
       {
         model: resolvedModel,
         messages: [
-          { role: 'system', content: CONDENSE_SYSTEM_PROMPT },
+          { role: 'system', content: condenseSystemPrompt() },
           { role: 'user', content: conversation },
         ],
         stream: false,

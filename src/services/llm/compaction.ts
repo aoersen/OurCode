@@ -13,11 +13,15 @@
  */
 
 import { ApiConfigGroup, LLMToolCall } from '@/types'
+import { pickPrompt, promptLang } from '@/services/prompts'
 import { sendLLMRequest } from './LLMClient'
 import { DEFAULT_CONTEXT_WINDOW, getContextWindow } from './modelDefaults'
 
 /** Marker prefix of the summary system message injected into requests. */
 export const SUMMARY_MARKER = '[上下文压缩]'
+/** English marker — a prompt-language switch must not orphan summaries written
+ *  in the other language, so `isSummaryMessage` accepts both. */
+export const SUMMARY_MARKER_EN = '[Context compaction]'
 
 // Re-exported for callers/tests that historically imported them from here;
 // resolution itself now lives in modelDefaults so every consumer agrees.
@@ -145,13 +149,16 @@ export function findCompactionCutPoint(
 }
 
 export function buildSummaryBlock(summary: string): string {
-  return `${SUMMARY_MARKER} 较早的对话已压缩为以下摘要，仅作背景参考：\n\n${summary}`
+  return promptLang() === 'en'
+    ? `${SUMMARY_MARKER_EN} Earlier conversation was compacted into this summary; use it as background only:\n\n${summary}`
+    : `${SUMMARY_MARKER} 较早的对话已压缩为以下摘要，仅作背景参考：\n\n${summary}`
 }
 
 /** True for the injected summary system message (filtered from summarizer
- *  input — the previous summary is passed as the anchor instead). */
+ *  input — the previous summary is passed as the anchor instead). Both markers
+ *  are accepted so a prompt-language switch keeps recognizing old summaries. */
 export function isSummaryMessage(m: CompactMessage): boolean {
-  return m.role === 'system' && m.content.startsWith(SUMMARY_MARKER)
+  return m.role === 'system' && (m.content.startsWith(SUMMARY_MARKER) || m.content.startsWith(SUMMARY_MARKER_EN))
 }
 
 /** Tools whose calls mark files as read / edited (drives the summary's
@@ -206,12 +213,14 @@ export function extractFileOps(messages: CompactMessage[]): FileOps {
  *  append to the summary. Empty string when there's nothing to list. */
 export function formatFileOps(readFiles: string[], editedFiles: string[]): string {
   const parts: string[] = []
-  if (readFiles.length > 0) parts.push(`## 已读文件\n${readFiles.map((p) => `- ${p}`).join('\n')}`)
-  if (editedFiles.length > 0) parts.push(`## 已改文件\n${editedFiles.map((p) => `- ${p}`).join('\n')}`)
+  const readLabel = pickPrompt('已读文件', 'Read files')
+  const editedLabel = pickPrompt('已改文件', 'Modified files')
+  if (readFiles.length > 0) parts.push(`## ${readLabel}\n${readFiles.map((p) => `- ${p}`).join('\n')}`)
+  if (editedFiles.length > 0) parts.push(`## ${editedLabel}\n${editedFiles.map((p) => `- ${p}`).join('\n')}`)
   return parts.join('\n\n')
 }
 
-const SUMMARIZE_SYSTEM_PROMPT = `你是对话历史压缩器。把用户提供的对话历史压缩成一段结构化的中文摘要，供后续对话作为背景参考。
+const SUMMARIZE_SYSTEM_PROMPT_ZH = `你是对话历史压缩器。把用户提供的对话历史压缩成一段结构化的中文摘要，供后续对话作为背景参考。
 
 要求：
 - 保留：用户的核心目标、已完成的修改与决策、涉及的文件路径、未完成事项、todo 进度、计划状态、阻塞点、已知问题
@@ -224,13 +233,34 @@ const SUMMARIZE_SYSTEM_PROMPT = `你是对话历史压缩器。把用户提供�
 ## 相关文件
 - 只输出摘要本身，不要任何开场白或解释`
 
+const SUMMARIZE_SYSTEM_PROMPT_EN = `You compress conversation history. Condense the conversation provided by the user into a structured summary that later turns can use as background.
+
+Requirements:
+- Keep: the user's core goal, completed changes and decisions, affected file paths, unfinished items, todo progress, plan status, blockers, known issues
+- Drop: intermediate tool-execution details, repeated exploration, temporary guesses
+- Write the summary in the language of the conversation (English conversation → English summary)
+- Use this fixed structure:
+## Goal
+## Key details
+## Work status (Completed / Active / Blocked)
+## Next steps
+## Relevant files
+- Output only the summary itself — no preamble or explanation`
+
+function summarizeSystemPrompt(): string {
+  return promptLang() === 'en' ? SUMMARIZE_SYSTEM_PROMPT_EN : SUMMARIZE_SYSTEM_PROMPT_ZH
+}
+
 export function buildSummarizePrompt(anchor: string, history: string): { system: string; user: string } {
   const anchorBlock = anchor.trim()
-    ? `已有摘要（请基于它更新而非重写，保留仍为真的信息，删除已过时的信息）：\n${anchor.trim()}\n`
+    ? pickPrompt(
+        `已有摘要（请基于它更新而非重写，保留仍为真的信息，删除已过时的信息）：\n${anchor.trim()}\n`,
+        `Existing summary (update it instead of rewriting; keep what is still true and drop what is outdated):\n${anchor.trim()}\n`,
+      )
     : ''
   return {
-    system: SUMMARIZE_SYSTEM_PROMPT,
-    user: `${anchorBlock}对话历史：\n${history}`,
+    system: summarizeSystemPrompt(),
+    user: pickPrompt(`${anchorBlock}对话历史：\n${history}`, `${anchorBlock}Conversation history:\n${history}`),
   }
 }
 
@@ -255,11 +285,20 @@ function renderToolCallBrief(tc: LLMToolCall): string {
 }
 
 function renderHistoryEntry(m: CompactMessage): string {
-  const label = m.role === 'user' ? '用户' : m.role === 'assistant' ? 'AI' : '工具结果'
+  const label = m.role === 'user'
+    ? pickPrompt('用户', 'User')
+    : m.role === 'assistant'
+      ? 'AI'
+      : pickPrompt('工具结果', 'Tool result')
   const calls = m.toolCalls?.length
-    ? `\n[工具: ${m.toolCalls.slice(0, 4).map(renderToolCallBrief).join('; ')}${
-        m.toolCalls.length > 4 ? ` 等 ${m.toolCalls.length} 个` : ''
-      }]`
+    ? pickPrompt(
+        `\n[工具: ${m.toolCalls.slice(0, 4).map(renderToolCallBrief).join('; ')}${
+          m.toolCalls.length > 4 ? ` 等 ${m.toolCalls.length} 个` : ''
+        }]`,
+        `\n[Tools: ${m.toolCalls.slice(0, 4).map(renderToolCallBrief).join('; ')}${
+          m.toolCalls.length > 4 ? `; ${m.toolCalls.length} total` : ''
+        }]`,
+      )
     : ''
   return `${label}: ${m.content}${calls}`
 }

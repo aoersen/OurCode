@@ -18,6 +18,7 @@ import {
   waitForLoad,
 } from '@/editor/modelRegistry'
 import type { FileStreamChunk } from '@shared/types'
+import { configureClientSimulation } from '@/services/llm/clientSimulation'
 
 // Files larger than this ask for confirmation before opening (they take a lot
 // of memory — a few hundred MB of text needs GBs of RAM in the editor model).
@@ -1161,6 +1162,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     return LANGUAGE_MAP[ext] || 'plaintext'
   },
 }))
+
+// 客户端模拟（中转站兼容）：偏好是唯一数据源，按请求惰性读取。接线放在这里
+// 而不是聊天 store —— 设置页的「测试连接 / 获取模型列表」也走 llmFetch，
+// 不能依赖聊天链路是否已初始化。
+configureClientSimulation(() => {
+  const prefs = useEditorStore.getState().preferences
+  return {
+    enabled: prefs.clientSimulationEnabled === true,
+    userAgent: prefs.clientSimulationUserAgent ?? '',
+    headers: prefs.clientSimulationHeaders ?? {},
+  }
+})
 
 // Mirror the tab/panel layout to localStorage whenever it changes (debounced).
 // Cursor moves / streaming progress / isDirty toggles never change the

@@ -19,6 +19,7 @@ import { initClawBridge } from './services/claw/clawBridge'
 import { initOfficeClawRelay } from './services/office/clawRelay'
 import { registerCoreCommands } from './services/commands/coreCommands'
 import { setLocale, resolveLocale, getSystemLocale, type LanguagePreference } from './i18n'
+import { setPromptLanguage, type PromptLanguage } from './services/prompts'
 import { IS_OFFICE } from './utils/windowMode'
 
 export default function App() {
@@ -46,6 +47,13 @@ export default function App() {
     loadCommands()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only refresh on language change
   }, [language])
+
+  // Prompt language is its own preference — NOT coupled to the UI language.
+  // Synced separately so a Chinese UI can run English prompts (and vice versa).
+  const promptLanguage = useEditorStore((s) => s.preferences.promptLanguage)
+  useEffect(() => {
+    setPromptLanguage((promptLanguage ?? 'zh-CN') as PromptLanguage)
+  }, [promptLanguage])
 
   useEffect(() => {
     const hasCompleted = localStorage.getItem('hasCompletedOnboarding')

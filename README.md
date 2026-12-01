@@ -59,7 +59,7 @@ A desktop AI code editor built with Electron: multiple LLM providers, agentic to
 ### Extensibility
 
 - Plugins in Web Worker sandboxes with a permission manifest and an in-app installer.
-- VS Code or JetBrains keybinding presets, custom themes, and a Chinese/English UI.
+- VS Code or JetBrains keybinding presets, custom themes, and a Chinese/English UI — the built-in AI prompt stack (system prompts, mode instructions, summaries, subagents) has its own language setting, independent of the UI language, and replies follow the language you write in.
 
 ### Other
 

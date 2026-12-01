@@ -6,6 +6,7 @@ import ToolStepRow, { extractKey } from '../ChatPanel/ToolStepRow'
 import ErrorCard from '../ChatPanel/ErrorCard'
 import { MONO, GRADIENT, roleAvatar } from './officeTheme'
 import { roleLabel, summarizeTask } from '@/services/office/mapping'
+import { INBOUND_RE } from '@/utils/inboundMessage'
 import type { ChatMessage, ChatSession } from '@/types'
 
 /**
@@ -35,8 +36,7 @@ type Turn =
   // 以独立条目呈现，不算用户指令。
   | { kind: 'inbound'; id: string; sender: string; content: string }
 
-/** 会话间消息前缀（receiveInboundMessage 投递格式）。 */
-const INBOUND_RE = /^\[来自会话「(.+?)」的会话间消息\]\n\n?/
+/** 会话间消息前缀（receiveInboundMessage 投递格式，见 utils/inboundMessage）。 */
 
 /** 配对的工具结果条目（assistant 消息的 toolResults 元素）。 */
 type ToolResultEntry = NonNullable<ChatMessage['toolResults']>[number]

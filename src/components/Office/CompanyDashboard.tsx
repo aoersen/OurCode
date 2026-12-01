@@ -22,6 +22,7 @@ import { MONO, CANVAS, GRADIENT, roleAvatar } from './officeTheme'
 import RoleMcpSettingsCard from './RoleMcpSettingsCard'
 import { useThrottledValue } from '@/utils/useThrottledValue'
 import { useElementSize } from '@/hooks/useElementSize'
+import { stripInboundHeader } from '@/utils/inboundMessage'
 import { shouldStackDashboard } from '@/services/office/dashboardLayout'
 import type { SubAgentProgress } from '@shared/types'
 
@@ -213,7 +214,7 @@ export default function CompanyDashboard({ active = true }: { active?: boolean }
       if (!s.workerRole || !s.workerSlot || s.projectPath !== projectPath) continue
       const lastInbound = [...s.messages].reverse().find((m) => m.role === 'user')
       const doing = lastInbound
-        ? summarizeTask(lastInbound.content.replace(/^\[来自会话「.+?」的会话间消息\]\n\n?/, ''), 30)
+        ? summarizeTask(stripInboundHeader(lastInbound.content), 30)
         : '待命中 · 等待总监派发'
       map.set(s.workerSlot, { working: runningSessionIds.includes(s.id), doing, sessionId: s.id })
     }

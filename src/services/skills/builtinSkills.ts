@@ -10,6 +10,7 @@
  * The protected "skill-creator" lives here: the skill that teaches the model
  * how to author and iterate on new skills for OurCode.
  */
+import { pickPrompt, promptLang } from '@/services/prompts'
 
 export interface BuiltinSkill {
   name: string
@@ -18,7 +19,7 @@ export interface BuiltinSkill {
   content: string
 }
 
-const SKILL_CREATOR_CONTENT = `---
+const SKILL_CREATOR_CONTENT_ZH = `---
 name: skill-creator
 description: 创建、改进与迭代自定义技能（skill）。当用户想新建一个技能、把重复的工作流沉淀为可复用技能、修改已有技能的 SKILL.md、或优化技能的触发描述时使用——即使用户没有明说「技能」，只要表达了「把这件事固化下来 / 以后自动执行」的意图，也应主动触发本技能。
 ---
@@ -157,16 +158,162 @@ OurCode 分三层加载技能：
 - 重复，直到用户满意或改进不再见效。
 `
 
-export const BUILTIN_SKILLS: BuiltinSkill[] = [
-  {
-    name: 'skill-creator',
-    description:
-      '创建、改进与迭代自定义技能（skill）。当用户想新建一个技能、把重复的工作流沉淀为可复用技能、修改已有技能的 SKILL.md、或优化技能的触发描述时使用——即使用户没有明说「技能」，只要表达了「把这件事固化下来 / 以后自动执行」的意图，也应主动触发本技能。',
-    content: SKILL_CREATOR_CONTENT,
-  },
-]
+const SKILL_CREATOR_CONTENT_EN = `---
+name: skill-creator
+description: Create, improve, and iterate custom skills. Use when the user wants a new skill, wants a repeated workflow captured as a reusable skill, wants to edit an existing SKILL.md, or wants to optimize a skill's trigger description — even if they never say "skill", any intent to "make this permanent" or "run it automatically from now on" should trigger this skill.
+---
 
-const BUILTIN_NAMES = new Set(BUILTIN_SKILLS.map((s) => s.name))
+# Skill creator
+
+Use this to author and continuously improve OurCode custom skills.
+
+## Core loop
+
+- Understand what the skill should do and roughly how.
+- Write a draft skill (SKILL.md).
+- Run it with 2-3 realistic test prompts.
+- Review the output with the user and revise.
+- Repeat until the skill is good enough.
+
+When loaded, first infer where the user is in the loop: they may ask for "a skill that does X" (start at the top) or already have a draft (jump to evaluation/iteration). Be flexible — if they say "skip the formal evaluation, let's just chat", do that.
+
+## Talking to the user
+
+Users range from veteran skill authors to beginners; read the context cues. When unsure, explain a term in one sentence (e.g. "an evaluation prompt is just a test message you send to see how the skill performs") and never assume familiarity.
+
+---
+
+## Creating a skill
+
+### 1. Clarify the intent
+
+First understand what the user wants. If the conversation already shows a workflow worth capturing (e.g. the user repeatedly does the same manual steps and says "make this a skill"), extract the answers from history first — which tools were used, step order, user corrections, input/output formats. Confirm gaps with the user before drafting.
+
+Questions to settle:
+
+1. What should the skill let the model do?
+2. When should it trigger? Which user phrasings or situations?
+3. What output format is expected?
+4. Are there example inputs/outputs that pin down the behavior?
+
+### 2. Where the skill lives
+
+OurCode discovers skills in these directories (highest priority first):
+
+- Project .ourcode/skills/<name>/SKILL.md — project skill, travels with the project.
+- Project skills/<name>/SKILL.md — landing area for the registry / imported skills.
+- <userData>/skills/<name>/SKILL.md — global skill, available everywhere.
+
+Write new skills to the project .ourcode/skills/ by default — it is project-scoped and can be committed with the source. For a skill shared across all projects, write to <userData>/skills/. If the same name exists in several places, the project skill wins over the global one.
+
+### 3. Write SKILL.md
+
+Each skill is a directory containing SKILL.md (YAML frontmatter + markdown body):
+
+    my-skill/
+    ├── SKILL.md          (required)
+    └── (optional)
+        ├── references/   (supplementary docs read on demand)
+        ├── scripts/      (helper scripts that can be called)
+        └── assets/       (templates, fixtures, …)
+
+Required frontmatter:
+
+- name — skill identifier, lowercase kebab-case, 1-64 characters, must match the directory name.
+- description — when to trigger and what it does. This is the main trigger signal: put both "what" and "when" here, not in the body. Models under-trigger skills, so write the description assertively: instead of "builds internal data dashboards", write "builds fast internal data dashboards. Use when the user mentions dashboards, data visualization, internal metrics, or wants to show any company data — even without the word 'dashboard'".
+
+Most skills only need name and description.
+
+### 4. Progressive disclosure
+
+OurCode loads skills in three layers:
+
+1. Metadata (name + description) always sits in context; keep it short.
+2. The SKILL.md body loads only when the skill triggers; keep it under ~500 lines.
+3. Bundled files (references/, scripts/, assets/) are read on demand, with no practical size limit.
+
+When the body grows too long, move domain detail into reference files and tell the model in SKILL.md when to read them.
+
+### 5. Writing style
+
+Use imperatives ("read the file before editing"). When a rule is not obvious, explain why — modern models follow rules better when they understand the reason. If you catch yourself writing all-caps MUST/NEVER, the rule usually needs a better explanation, not louder emphasis.
+
+Examples beat rules. When the skill produces structured output, give literal examples; when it uses a specific tool, show the call.
+
+### 6. Test prompts
+
+After drafting, write 2-3 realistic test prompts — the kind the user would actually type, with concrete file paths, column names, colloquial phrasing, even typos. Share them with the user: "I'd like to try these scenarios — anything to add or change?"
+
+Then run them one at a time: load the draft skill, send the test prompt, inspect the result, and review it with the user.
+
+---
+
+## Evaluating a draft
+
+For each test prompt:
+
+1. Confirm the draft skill is somewhere OurCode can discover (one of the directories above).
+2. In a fresh conversation, send the test prompt. Either let the description trigger it or force it with /skill-name prompt.
+3. Review the result with the user: did it trigger? Is the output as expected? Where did it drift?
+
+Also record the result and the trace: if the skill makes the model do busywork (re-reading the same files, writing one-off scripts, going in circles), the skill is too heavy or unclear — that is a signal to cut, not to add more rules.
+
+---
+
+## Improving a skill
+
+This is the core of the loop. After the test prompts run and the user reviews the output, make it better.
+
+Ideas:
+
+1. Generalize from feedback. You and the user iterate on a few examples, but the skill must handle inputs beyond those. When a stubborn problem resists a targeted fix, change the angle or the metaphor instead of stacking constraints. Over-fitted micro-rules and oppressive MUSTs only make the skill worse.
+2. Keep the prompt lean. Delete what adds no value. When the model wastes tokens on skill-induced busywork, remove that guidance and observe.
+3. Explain why. Today's models reason well with context. Even when user feedback is terse or frustrated, first figure out what they actually want and write that understanding into the instructions. Rewording usually beats adding constraints.
+4. Look for repeated labor. If every trial independently writes the same helper script or walks the same multi-step flow, bundle the script into scripts/ and point the skill at it — write it once instead of making the model rebuild it every time.
+
+Then loop: apply the improvements → rerun the test prompts → show the user → continue until satisfied or improvements stop paying off.
+
+---
+
+## Updating an existing skill
+
+When the user wants to change an installed skill instead of creating one:
+
+- Keep the original name and directory name. An installed skill named research-helper stays research-helper after the update, not research-helper-v2.
+- If the original path is read-only, copy it to a writable location (.ourcode/skills/ or <userData>/skills/) before editing, so discovery precedence covers the original.
+- A same-named skill discovered from different paths remains a separate installation; the path is the installation identity.
+
+Note: built-in skills shipped with the app (such as this skill-creator) are always enabled and cannot be permanently deleted; they act as a fallback, can be overridden by a same-named skill, and the built-in default comes back when the override is removed.
+
+---
+
+## Core loop, once more
+
+- Understand what the skill does.
+- Write a draft.
+- Run it with 2-3 realistic test prompts.
+- Review with the user.
+- Improve.
+- Repeat until the user is satisfied or improvements stop paying off.
+`
+
+/** Built-in skills resolved for the configured prompt language (never cached
+ *  at import time, so a preference switch applies to the next discovery). */
+export function getBuiltinSkills(): BuiltinSkill[] {
+  return [
+    {
+      name: 'skill-creator',
+      description: pickPrompt(
+        '创建、改进与迭代自定义技能（skill）。当用户想新建一个技能、把重复的工作流沉淀为可复用技能、修改已有技能的 SKILL.md、或优化技能的触发描述时使用——即使用户没有明说「技能」，只要表达了「把这件事固化下来 / 以后自动执行」的意图，也应主动触发本技能。',
+        'Create, improve, and iterate custom skills. Use when the user wants a new skill, a repeated workflow captured as a reusable skill, an existing SKILL.md edited, or a skill trigger description optimized — any intent to "make this permanent" or "run it automatically from now on" should trigger this skill even without the word "skill".',
+      ),
+      content: promptLang() === 'en' ? SKILL_CREATOR_CONTENT_EN : SKILL_CREATOR_CONTENT_ZH,
+    },
+  ]
+}
+
+/** Protected built-in skill names — language-independent. */
+const BUILTIN_NAMES = new Set(['skill-creator'])
 
 /** Whether a name refers to a protected built-in skill. */
 export function isBuiltinSkillName(name: string): boolean {
