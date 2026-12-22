@@ -2,6 +2,7 @@ import { useChatStore } from '@/stores/chatStore'
 import { useUIStore, type ContextMenuItem } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
 import { askText } from '@/components/Common/PromptDialog'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 /** A session only needs the fields the menu inspects. */
 export interface SessionMenuTarget {
@@ -26,11 +27,15 @@ export function useSessionMenu() {
   const toggleArchive = useChatStore((s) => s.toggleArchive)
   const showContextMenu = useUIStore((s) => s.showContextMenu)
 
-  const handleDelete = (sessionId: string) => {
+  const handleDelete = async (sessionId: string) => {
     // Deleting stops the run — the user must know the file edits it already made
     // lose their rollback snapshots along with the conversation.
     const running = runningSessionIds.includes(sessionId)
-    if (confirm(t(running ? 'chat.deleteSessionConfirmRunning' : 'chat.deleteSessionConfirm'))) {
+    const ok = await askConfirm({
+      message: t(running ? 'chat.deleteSessionConfirmRunning' : 'chat.deleteSessionConfirm'),
+      variant: 'danger',
+    })
+    if (ok) {
       deleteSession(sessionId)
     }
   }

@@ -54,6 +54,29 @@ describe('parseLLMError classification', () => {
     expect(parseLLMError(new Error('网络请求失败')).type).toBe('network')
   })
 
+  it('classifies the relay session turn limit as turn_limit', () => {
+    const err = parseLLMError(new Error(
+      'API 请求失败 (400): {"error":{"message":"This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.","type":"invalid_request_error","param":"session_turn_limit_exceeded"}}'
+    ))
+    expect(err.type).toBe('turn_limit')
+    expect(err.code).toBe(400)
+    expect(err.message).toContain('轮次')
+    expect(err.detail).toContain('session_turn_limit_exceeded')
+  })
+
+  it('keeps an ordinary long-context 400 as bad_request (no turn-limit false positive)', () => {
+    const err = parseLLMError(new Error('API 请求失败 (400): prompt is too long'))
+    expect(err.type).toBe('bad_request')
+    expect(err.message).not.toContain('中转网关')
+  })
+
+  it('recognizes the turn-limit notice even without the structured param', () => {
+    const err = parseLLMError(new Error(
+      'API 请求失败 (400): 当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。'
+    ))
+    expect(err.type).toBe('turn_limit')
+  })
+
   it('extracts the raw upstream detail into the collapsible area', () => {
     const err = parseLLMError(new Error('API 请求失败 (400): {"error":{"message":"bad payload"}}'))
     expect(err.detail).toBe('{"error":{"message":"bad payload"}}')

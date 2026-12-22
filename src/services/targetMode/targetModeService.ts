@@ -11,7 +11,8 @@
  * the project root (main-process allowedRoots guard).
  */
 
-import { TARGET_MODE_SPEC_MD, TARGET_MODE_INDEX_INIT, TARGET_MODE_STATUS_INIT } from './spec'
+import { TARGET_MODE_INDEX_INIT, TARGET_MODE_STATUS_INIT } from './spec'
+import { promptText } from '@/services/prompts'
 import { DEFAULT_PROJECT_BUDGET_LIMIT } from './budget'
 
 const TARGET_MODE_DIR = '.ourcode/targemode'
@@ -195,7 +196,7 @@ export async function ensureInitialized(root: string): Promise<void> {
   try {
     await safeCreateDir(`${base}/.ourcode`)
     await safeCreateDir(join(root))
-    await safeWriteIfMissing(join(root, 'SPEC.md'), TARGET_MODE_SPEC_MD)
+    await safeWriteIfMissing(join(root, 'SPEC.md'), promptText('system.targetModeSpec'))
     await safeWriteIfMissing(join(root, 'index.md'), TARGET_MODE_INDEX_INIT)
     await safeWriteIfMissing(join(root, 'implementationStatus.md'), TARGET_MODE_STATUS_INIT)
     await ensureGitIgnore(root)

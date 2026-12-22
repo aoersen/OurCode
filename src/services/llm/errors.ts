@@ -1,6 +1,7 @@
 import type { ChatError } from '@/types'
 import { t } from '@/i18n'
 import { redactSecrets, type RedactSecretsOptions } from './redact'
+import { isSessionTurnLimitError } from './turnLimit'
 
 /** 余额/额度类错误：多数中转站与官方 API 都用 403 表示「额度不够」，与
  *  真正鉴权失败（Key 错/无权限）同码。这里按响应体特征区分，避免把
@@ -42,7 +43,12 @@ export function parseLLMError(error: unknown, opts?: { redact?: RedactSecretsOpt
   const code = codeMatch ? Number(codeMatch[1]) : undefined
 
   let type: ChatError['type']
-  if (message.includes('超时') || message.toLowerCase().includes('timeout')) {
+  if (isSessionTurnLimitError(message)) {
+    // Relay gateway turn cap (Codex-style). The chat path normally recovers
+    // automatically; this card only appears when compaction is disabled or the
+    // retry also failed.
+    type = 'turn_limit'
+  } else if (message.includes('超时') || message.toLowerCase().includes('timeout')) {
     type = 'timeout'
   } else if (
     message.toLowerCase().includes('failed to fetch') ||
@@ -79,6 +85,7 @@ export function parseLLMError(error: unknown, opts?: { redact?: RedactSecretsOpt
     rate_limit: () => t('chat.errorRateLimit'),
     server: () => t('chat.errorServer', { code: code ?? 500 }),
     bad_request: () => t('chat.errorBadRequest', { code: code ?? 400 }),
+    turn_limit: () => t('chat.errorTurnLimit'),
     unknown: () => t('chat.errorUnknown'),
   }[type]()
 

@@ -8,6 +8,7 @@ import { registerCommand, unregisterCommand } from '@/services/commands/commandR
 import { useEditorStore } from '@/stores/editorStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 /**
  * PluginManager handles plugin lifecycle:
@@ -602,7 +603,7 @@ export class PluginManager {
     const permissionList = permissions.map((p) => `  - ${p}: ${permissionLabels[p] || p}`).join('\n')
     const message = `A plugin requests the following permissions:\n\n${permissionList}\n\nGrant these permissions?`
 
-    const approved = confirm(message)
+    const approved = await askConfirm({ message, variant: 'info' })
     if (!approved) {
       // Grant only safe read-only permissions by default
       const safeDefaults: PluginPermission[] = permissions.filter((p) =>

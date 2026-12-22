@@ -6,7 +6,7 @@
  * user can fix issues before committing.
  */
 import { sendLLMRequest } from '@/services/llm/LLMClient'
-import { pickPrompt, promptLang } from '@/services/prompts'
+import { pickPrompt, promptText } from '@/services/prompts'
 import { ApiConfigGroup } from '@/types'
 
 export interface LifeguardFinding {
@@ -17,47 +17,16 @@ export interface LifeguardFinding {
   suggestion?: string
 }
 
-const LIFEGUARD_PROMPT = `你是代码审查专家。请审查下面的 git diff，找出其中的潜在缺陷：
-- 逻辑错误（错误的条件、边界处理缺失、竞态）
-- 空值/未定义访问、资源泄漏、未处理的错误路径
-- 安全问题（注入、路径穿越、敏感信息泄露）
-- 明显的行为回归
-
-只输出 JSON 数组，格式：
-[{"severity":"error|warning|info","file":"文件名","line":行号(可省略),"message":"问题描述","suggestion":"修复建议(可省略)"}]
-不要输出任何其他文字或 markdown。没有发现问题时输出 []。
-
-git diff:
-\`\`\`
-{diff}
-\`\`\``
-
-const LIFEGUARD_PROMPT_EN = `You are a code reviewer. Review the git diff below and find potential defects:
-- Logic errors (wrong conditions, missing boundary handling, races)
-- Null/undefined access, resource leaks, unhandled error paths
-- Security problems (injection, path traversal, secret leakage)
-- Obvious behavior regressions
-
-Output only a JSON array in this shape:
-[{"severity":"error|warning|info","file":"file name","line":line number (optional),"message":"problem description","suggestion":"fix suggestion (optional)"}]
-No other text or markdown. Output [] when nothing is found.
-
-git diff:
-\`\`\`
-{diff}
-\`\`\``
-
 /** Run a Lifeguard check on a diff. Throws on unrecoverable errors. */
 export async function runLifeguardCheck(
   diff: string,
   configGroup: ApiConfigGroup,
 ): Promise<LifeguardFinding[]> {
-  const template = promptLang() === 'en' ? LIFEGUARD_PROMPT_EN : LIFEGUARD_PROMPT
-  const prompt = template.replace('{diff}', diff.slice(0, 20000) || pickPrompt('(空 diff)', '(empty diff)'))
+  const prompt = promptText('lifeguard.template', { diff: diff.slice(0, 20000) || pickPrompt('(空 diff)', '(empty diff)') })
   const req = {
     model: configGroup.defaultModel || '',
     messages: [
-      { role: 'system' as const, content: pickPrompt('你只输出合法的 JSON，不输出其他内容。', 'Output valid JSON only, nothing else.') },
+      { role: 'system' as const, content: promptText('lifeguard.system') },
       { role: 'user' as const, content: prompt },
     ],
     stream: false,

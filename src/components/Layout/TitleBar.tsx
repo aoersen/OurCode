@@ -7,6 +7,7 @@ import { useConfigStore } from '@/stores/configStore'
 import { useI18n } from '@/i18n/useI18n'
 import BrandBadge from './BrandBadge'
 import { IS_OFFICE } from '@/utils/windowMode'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 interface MenuItem {
   label: string
@@ -321,8 +322,8 @@ export default function TitleBar() {
             URL.revokeObjectURL(url)
           } catch (e) { console.error(e) }
         }},
-        { label: t('menu.help.clearData'), action: () => {
-          if (confirm(t('layout.clearDataConfirm'))) {
+        { label: t('menu.help.clearData'), action: async () => {
+          if (await askConfirm({ message: t('layout.clearDataConfirm'), variant: 'danger' })) {
             localStorage.clear()
             window.location.reload()
           }

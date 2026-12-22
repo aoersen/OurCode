@@ -202,6 +202,36 @@ describe('ResponsesAdapter.sendRequest — streaming', () => {
     expect(chunks).toHaveLength(2)
     expect(chunks[1]).toEqual({ content: '', done: true, usage: { promptTokens: 1, completionTokens: 1 } })
   })
+
+  it('preserves the nested response.failed code/message', async () => {
+    llmFetchMock.mockResolvedValue(sseResponse([
+      {
+        type: 'response.failed',
+        response: {
+          error: {
+            code: 'session_turn_limit_exceeded',
+            message: 'This conversation has reached 100 model turns.',
+          },
+        },
+      },
+    ]))
+
+    const adapter = new ResponsesAdapter()
+    await expect(async () => {
+      for await (const _ of adapter.sendRequest(makeRequest({ stream: true }), config)) { /* drain */ }
+    }).rejects.toThrow(/session_turn_limit_exceeded/)
+  })
+
+  it('surfaces a top-level SSE error object', async () => {
+    llmFetchMock.mockResolvedValue(sseResponse([
+      { error: { code: 'session_turn_limit_exceeded', message: 'limit reached' } },
+    ]))
+
+    const adapter = new ResponsesAdapter()
+    await expect(async () => {
+      for await (const _ of adapter.sendRequest(makeRequest({ stream: true }), config)) { /* drain */ }
+    }).rejects.toThrow(/session_turn_limit_exceeded/)
+  })
 })
 
 describe('ResponsesAdapter.fetchModels', () => {

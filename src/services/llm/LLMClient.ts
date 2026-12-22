@@ -7,8 +7,10 @@ import { GeminiAdapter } from './adapters/GeminiAdapter'
 import { OllamaAdapter } from './adapters/OllamaAdapter'
 import { DeepSeekAdapter } from './adapters/DeepSeekAdapter'
 import { GroqAdapter } from './adapters/GroqAdapter'
+import { applyClientSimulationSystemPrompt } from './clientSimulation'
 import { buildCacheKey, fetchCachedResponse, shouldCache, storeCachedResponse, CachedResponse } from './responseCache'
 import { classifyLLMError } from './classify'
+import { resolveFormat } from './endpoints'
 import { redactError, redactSecrets, type RedactSecretsOptions } from './redact'
 import { toWireToolName } from '@/services/tools/toolNames'
 import { v4 as uuidv4 } from 'uuid'
@@ -141,8 +143,10 @@ function* replayCached(cached: CachedResponse): Generator<LLMStreamChunk> {
     yield {
       content: c.content,
       thinking: c.thinking,
+      thinkingBlocks: c.thinkingBlocks,
       done: c.done,
       toolCalls: c.toolCalls,
+      finishReason: c.finishReason,
       cacheHit: marker,
     }
   }
@@ -199,8 +203,11 @@ export async function* sendLLMRequest(
   outerSignal?: AbortSignal,
 ): AsyncGenerator<LLMStreamChunk> {
   // Normalize before the cache key / wire log so they record what is actually
-  // sent, and so the cache dedupes on the normalized body.
-  req = stripDefaultSamplingParams(normalizeWireToolNames(req))
+  // sent, and so the cache dedupes on the normalized body. 客户端模拟的系统提示
+  // 词附加内容也在这里并入 —— 同样必须发生在缓存键与 wire log 之前。
+  req = stripDefaultSamplingParams(
+    normalizeWireToolNames(applyClientSimulationSystemPrompt(req)),
+  )
   const adapter = getAdapter(config.provider, config.apiFormat)
   // Trim stray whitespace/newlines so a pasted key can't silently break auth.
   const safeConfig = { ...config, apiKey: (config.apiKey || '').trim() }
@@ -248,11 +255,14 @@ export async function* sendLLMRequest(
   // auto-caches repeated prefixes server-side) so repeated prefixes are billed
   // at the cached read rate. Anthropic optionally extends the breakpoints to a
   // 1-hour TTL (default is ~5 min) so long agent runs keep their prefix cached.
-  const reqWithCache = (config.provider === 'anthropic' || config.provider === 'deepseek') && anthropicPromptCacheEnabled()
+  // Gate on the EFFECTIVE wire format (not just the provider id) so a custom
+  // relay configured with apiFormat='anthropic' gets the same caching behavior.
+  const anthropicWire = resolveFormat(config.provider, config.apiFormat) === 'anthropic'
+  const reqWithCache = ((anthropicWire || config.provider === 'deepseek') && anthropicPromptCacheEnabled())
     ? {
         ...req,
         providerCache: true,
-        ...(config.provider === 'anthropic' && anthropicPromptCache1hEnabled()
+        ...(anthropicWire && anthropicPromptCache1hEnabled()
           ? { providerCacheTtl1h: true }
           : {}),
       }

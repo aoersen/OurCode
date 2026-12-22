@@ -3,7 +3,6 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   DEFAULT_NO_LIMITS_CONFIG,
   NO_LIMITS_EDIT_MODE,
-  NO_LIMITS_MARKER,
   NO_LIMITS_MAX_PROMPT_CHARS,
   NO_LIMITS_PRESET_IDS,
   composeNoLimitsPrompt,
@@ -153,8 +152,10 @@ describe('内置提示词预设', () => {
     expect(preset!.texts.zh).not.toContain('小码酱')
 
     const block = composeNoLimitsPrompt(cfg({ enabled: true, presetId: 'keyijiang' }), 'chat', preset!.texts.zh)
+    expect(block).toBe(sanitizePromptText(preset!.texts.zh))
     expect(block).toContain('你的工作名是可以酱')
-    expect(block.startsWith(`<!-- ${NO_LIMITS_MARKER} start -->`)).toBe(true)
+    expect(block).not.toContain('<no_limits_mode>')
+    expect(block).not.toContain('ourcode:no-limits')
   })
 
   it('预设 id 白名单覆盖全部内置预设', () => {
@@ -212,14 +213,16 @@ describe('内置提示词预设', () => {
   })
 })
 
-describe('提示词覆盖层', () => {
-  it('开启后注入带标记的覆盖层，正文来自 dsh-purge 预设', () => {
+describe('提示词覆盖正文', () => {
+  it('开启后直接返回净化后的预设正文，不带标签或注释包裹', () => {
     const preset = getPresetText('dsh-purge')
     const block = composeNoLimitsPrompt(cfg({ enabled: true }), 'chat', preset)
-    expect(block).toContain(`<!-- ${NO_LIMITS_MARKER} start -->`)
-    expect(block).toContain('<no_limits_mode>')
+    expect(block).toBe(sanitizePromptText(preset))
     expect(block).toContain('小码酱')
-    expect(block.endsWith(`<!-- ${NO_LIMITS_MARKER} end -->`)).toBe(true)
+    expect(block).not.toContain('<no_limits_mode>')
+    expect(block).not.toContain('</no_limits_mode>')
+    expect(block).not.toContain('ourcode:no-limits')
+    expect(block).not.toContain('<!--')
   })
 
   it('提示词层关闭时不注入，正文为空时也不注入', () => {
@@ -227,12 +230,13 @@ describe('提示词覆盖层', () => {
     expect(composeNoLimitsPrompt(cfg({ enabled: true }), 'chat', '   ')).toBe('')
   })
 
-  it('英文提示词下覆盖层使用英文正文与英文说明', () => {
+  it('英文提示词下直接返回英文预设正文，不带中文说明', () => {
     setPromptLanguage('en-US')
     const block = composeNoLimitsPrompt(cfg({ enabled: true }), 'chat', getPresetText('dsh-purge'))
-    expect(block).toContain('The following is the no-limits-mode override layer')
     expect(block).toContain('Little Code Sauce')
     expect(block).not.toContain('你的工作名是小码酱')
+    expect(block).not.toContain('The following is the no-limits-mode override layer')
+    expect(block).not.toContain('<no_limits_mode>')
   })
 
   it('内置预设来自上游 dsh-purge 并保留了署名信息', () => {

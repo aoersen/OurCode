@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { filterSlashCommands, buildSlashPrompt, SLASH_COMMANDS, getSkillSlashCommands, getAllSlashCommands } from '@/services/commands/slashCommands'
+import { filterSlashCommands, buildSlashPrompt, SLASH_COMMANDS, getSkillSlashCommands, getAllSlashCommands, getClaudeCommands, parseClaudeCommand } from '@/services/commands/slashCommands'
 
 describe('slashCommands', () => {
   it('registers a set of built-in commands', () => {
@@ -94,5 +94,65 @@ describe('skill-derived slash commands', () => {
     expect(ids.has('skill-code-review')).toBe(true)
     expect(ids.has('skill-skill-creator')).toBe(true)
     expect(ids.has('explain')).toBe(true)
+  })
+})
+
+describe('Claude Code custom commands', () => {
+  const root = 'C:/cmd-ws'
+
+  function stub(files: Record<string, string>, dirs: Record<string, Array<{ name: string; isDirectory: boolean }>>) {
+    const api = {
+      listDir: vi.fn(async (dir: string) => dirs[dir] || []),
+      readFile: vi.fn(async (path: string) => {
+        if (!(path in files)) throw new Error('ENOENT')
+        return { content: files[path], encoding: 'utf-8' }
+      }),
+      stat: vi.fn(async () => ({ size: 1, isFile: true, isDirectory: false, createdAt: 1, modifiedAt: 1000 })),
+      getPath: vi.fn(async (key: string) => (key === 'home' ? 'C:/home' : 'C:/userData')),
+    }
+    vi.stubGlobal('window', { electronAPI: api })
+    return api
+  }
+
+  it('parses frontmatter description and maps $ARGUMENTS onto the selection', () => {
+    const parsed = parseClaudeCommand('---\ndescription: Review staged changes\n---\nReview: $ARGUMENTS', 'review')
+    expect(parsed.description).toBe('Review staged changes')
+    const prompt = buildSlashPrompt(
+      { id: 'x', name: 'review', description: parsed.description, template: parsed.template },
+      { selection: 'diff body', file: '', language: '' },
+    )
+    expect(prompt).toBe('Review: diff body')
+  })
+
+  it('discovers project commands and one level of namespaces', async () => {
+    stub(
+      {
+        [`${root}/.claude/commands/review.md`]: '---\ndescription: review code\n---\n审查 $ARGUMENTS',
+        [`${root}/.claude/commands/frontend/component.md`]: '生成组件\n',
+      },
+      {
+        [`${root}/.claude/commands`]: [
+          { name: 'review.md', isDirectory: false },
+          { name: 'frontend', isDirectory: true },
+        ],
+        [`${root}/.claude/commands/frontend`]: [{ name: 'component.md', isDirectory: false }],
+      },
+    )
+    const cmds = await getClaudeCommands(root, 'project')
+    expect(cmds.map((c) => c.name)).toEqual(['review', 'frontend:component'])
+    expect(cmds[0].description).toBe('review code')
+    expect(cmds[1].template).toContain('生成组件')
+  })
+
+  it('lets a project command override a same-named built-in', async () => {
+    stub(
+      { [`${root}/.claude/commands/review.md`]: '自定义审查流程\n' },
+      { [`${root}/.claude/commands`]: [{ name: 'review.md', isDirectory: false }] },
+    )
+    const all = await getAllSlashCommands(root)
+    const review = all.filter((c) => c.name === 'review')
+    expect(review).toHaveLength(1)
+    expect(review[0].id).toContain('claude-project-')
+    expect(buildSlashPrompt(review[0], { selection: '', file: '', language: '' })).toContain('自定义审查流程')
   })
 })

@@ -170,7 +170,7 @@ export default function ModelSelector() {
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="shrink-0 ml-auto opacity-60"><polyline points="6 9 12 15 18 9" /></svg>
         </button>
 
-        <button onClick={() => fetchModels()} disabled={isLoadingModels}
+        <button onClick={() => fetchModels(undefined, { force: true })} disabled={isLoadingModels}
           className="p-1.5 rounded-lg text-nova-text-muted hover:text-nova-text-primary hover:bg-nova-hover disabled:opacity-50 transition-colors" title="刷新模型列表">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
             <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
@@ -278,7 +278,7 @@ export default function ModelSelector() {
           {modelsError && (
             <div className="flex items-center gap-2 px-3.5 py-3 text-[11px] bg-red-500/10 border-t border-red-500/30 text-red-400">
               <span className="flex-1 truncate">获取模型失败: {modelsError}</span>
-              <button onClick={() => fetchModels()} disabled={isLoadingModels}
+              <button onClick={() => fetchModels(undefined, { force: true })} disabled={isLoadingModels}
                 className="shrink-0 px-2 py-0.5 bg-red-500/20 text-red-300 rounded hover:bg-red-500/30 disabled:opacity-50 transition-colors">重试</button>
             </div>
           )}
@@ -290,7 +290,7 @@ export default function ModelSelector() {
                 <>
                   <div className="text-xs font-medium text-nova-text-primary">暂无模型</div>
                   <div className="text-[11px] text-nova-text-muted">点「刷新」从接口拉取，或在设置里添加模型</div>
-                  <button onClick={() => fetchModels()} className="mt-1 px-3 py-1.5 text-[11px] bg-nova-hover text-nova-text-secondary rounded-lg hover:text-nova-text-primary transition-colors">
+                  <button onClick={() => fetchModels(undefined, { force: true })} className="mt-1 px-3 py-1.5 text-[11px] bg-nova-hover text-nova-text-secondary rounded-lg hover:text-nova-text-primary transition-colors">
                     刷新获取模型
                   </button>
                 </>
@@ -370,7 +370,7 @@ export default function ModelSelector() {
       {modelsError && !showModelList && (
         <div className="flex items-center gap-2 px-3 py-2 rounded-lg text-[11px] bg-red-500/10 border border-red-500/30 text-red-400">
           <span className="flex-1 truncate">获取模型失败: {modelsError}</span>
-          <button onClick={() => fetchModels()} disabled={isLoadingModels}
+          <button onClick={() => fetchModels(undefined, { force: true })} disabled={isLoadingModels}
             className="shrink-0 px-2 py-0.5 bg-red-500/20 text-red-300 rounded hover:bg-red-500/30 disabled:opacity-50 transition-colors">重试</button>
         </div>
       )}

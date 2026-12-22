@@ -280,7 +280,7 @@ export default function StatusBar() {
         {noLimitsActive && (
           <button
             type="button"
-            onClick={() => useUIStore.getState().openSettings({ tab: 'features' })}
+            onClick={() => useUIStore.getState().openSettings({ tab: 'nolimits' })}
             title={describeNoLimits(noLimitsConfig)}
             className="flex items-center gap-1 px-1.5 rounded text-nova-accent hover:bg-nova-accent/15"
           >
@@ -435,6 +435,18 @@ export default function StatusBar() {
                         {t('statusBar.modelsCount', { count: models.length })}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => fetchModels(activeConfigGroupId ?? undefined, { force: true })}
+                      disabled={isLoadingModels}
+                      title={t('statusBar.refetchModels')}
+                      aria-label={t('statusBar.refetchModels')}
+                      className="shrink-0 p-0.5 rounded cursor-pointer text-nova-text-muted hover:text-nova-text-primary hover:bg-nova-hover disabled:opacity-50 transition-colors"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={isLoadingModels ? 'animate-spin' : ''}>
+                        <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                      </svg>
+                    </button>
                   </div>
                 )}
 
@@ -456,7 +468,7 @@ export default function StatusBar() {
                     <button
                       className="shrink-0 px-2 py-0.5 rounded cursor-pointer hover:opacity-80 transition-opacity"
                       style={{ background: 'rgba(239,68,68,0.15)' }}
-                      onClick={() => fetchModels()}
+                      onClick={() => fetchModels(activeConfigGroupId ?? undefined, { force: true })}
                     >
                       {t('statusBar.retry')}
                     </button>
@@ -469,7 +481,7 @@ export default function StatusBar() {
                     <div className="px-3 pt-1 pb-1 text-[10px] text-nova-text-muted">{t('statusBar.notConfigured')}</div>
                     <button
                       className="w-full text-left px-3 py-2 text-[11px] text-nova-accent hover:bg-nova-hover cursor-pointer transition-colors"
-                      onClick={() => fetchModels()}
+                      onClick={() => fetchModels(activeConfigGroupId ?? undefined, { force: true })}
                     >
                       ↻ {t('statusBar.refetchModels')}
                     </button>

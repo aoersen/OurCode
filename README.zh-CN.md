@@ -30,8 +30,8 @@
 - 四种 Agent 模式：`confirm_before_change`、`auto_edit`、`plan`、`full_access`。
 - 计划模式：助手先提出计划、维护任务清单，并可在任务中途向你提问。
 - 内置子智能体 `code-reviewer`、`test-generator`、`researcher`，可用 `.ourcode/agents/*.md` 自定义；以权限递减、迭代/Token 预算与 checkpoint 回滚方式执行。
-- 技能系统：类 Claude Code 的 `SKILL.md` 发现机制，按需以只读工具加载。
-- 自动加载项目规则：`AGENTS.md`、`.ourcoderules`、`rules.json`、`RULES.md`、`.cursorrules`、`.windsurfrules`，已有规则的项目无需迁移。
+- Claude Code 兼容：`SKILL.md` 技能、`.claude/commands/*.md` 斜杠命令、`.claude/agents/*.md` 子智能体（工具名自动映射）、`.mcp.json` MCP 配置、`CLAUDE.md` 项目规则。
+- 自动加载项目规则：`AGENTS.md` / `CLAUDE.md`、`.ourcoderules`、`rules.json`、`RULES.md`、`.cursorrules`、`.windsurfrules`，已有规则的项目无需迁移。
 - 防空转：完全相同参数的重复调用先提醒，仍打转则停止运行并说明原因；被 `max_tokens` 截断的调用拒绝执行。
 - MCP：支持 stdio 与 HTTP（streamable）连接，断线自动重连。
 - 原生 git 工具（`git_status` / `git_diff` / `git_log` / `git_branch` / `git_add` / `git_commit` / `git_push`），零配置、无需 MCP；提交与推送需确认。

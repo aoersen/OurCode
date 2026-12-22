@@ -152,8 +152,22 @@ export class OpenAIAdapter implements LLMAdapter {
             return
           }
 
+          let json: any
           try {
-            const json = JSON.parse(data)
+            json = JSON.parse(data)
+          } catch {
+            continue // Skip invalid JSON lines
+          }
+          // Some relays report stream failures as a plain error object instead
+          // of a delta. Surface it (previously the chunk was silently ignored,
+          // so the turn ended with an empty reply).
+          if (json.error) {
+            const err = json.error
+            const message = typeof err === 'string' ? err : err?.message || 'LLM 流式请求失败'
+            const code = typeof err === 'object' && err ? err.code : undefined
+            throw new Error(code ? `${code}: ${message}` : message)
+          }
+          try {
             const delta = json.choices?.[0]?.delta
             const parsed = mapOpenAiUsage(json.usage)
             if (parsed) {
@@ -206,7 +220,7 @@ export class OpenAIAdapter implements LLMAdapter {
               }))
             }
           } catch {
-            // Skip invalid JSON lines
+            // Skip malformed chunks (same contract as before)
           }
         }
       }

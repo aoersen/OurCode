@@ -330,6 +330,9 @@ describe('AnthropicAdapter — prompt caching (cache_control)', () => {
   it('extends every breakpoint to a 1-hour TTL when providerCacheTtl1h is set', async () => {
     await drain(new AnthropicAdapter(), largeRequest({ providerCache: true, providerCacheTtl1h: true }))
 
+    // 1h TTL is GA on the official API but older gateways still want the beta.
+    expect(llmFetchMock.mock.calls[0][1].headers['anthropic-beta'])
+      .toBe('prompt-caching-2024-07-31,extended-cache-ttl-2025-04-11')
     const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
     expect(body.system[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' })
     expect(body.tools[body.tools.length - 1].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' })
@@ -338,5 +341,196 @@ describe('AnthropicAdapter — prompt caching (cache_control)', () => {
       type: 'ephemeral',
       ttl: '1h',
     })
+  })
+
+  it('uses the model-specific cache minimum (Opus 4.5/4.6 need 4096)', async () => {
+    // ~2400 estimated ASCII tokens — cacheable on Sonnet (1024) but below the
+    // 4096-token segment minimum Opus 4.5/4.6 enforce.
+    const req = largeRequest({ providerCache: true, model: 'claude-opus-4-6' })
+    req.messages = [
+      { role: 'system', content: 'x'.repeat(8000) },
+      { role: 'user', content: 'go' },
+    ]
+    await drain(new AnthropicAdapter(), req)
+
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    expect(JSON.stringify(body)).not.toContain('cache_control')
+  })
+})
+
+describe('AnthropicAdapter — request shape (system / thinking / limits)', () => {
+  it('merges every system message instead of keeping only the last (compaction summary)', async () => {
+    const req = baseRequest()
+    req.messages = [
+      { role: 'system', content: 'STABLE-SYSTEM-PROMPT' },
+      { role: 'system', content: 'SUMMARY-BLOCK' },
+      { role: 'user', content: 'hello' },
+    ]
+    await drain(new AnthropicAdapter(), req)
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    expect(body.system).toBe('STABLE-SYSTEM-PROMPT\n\nSUMMARY-BLOCK')
+  })
+
+  it('replays signed thinking blocks on assistant tool-use turns and drops unsigned ones', async () => {
+    const req = baseRequest()
+    req.messages = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant',
+        content: '',
+        thinking: 'plan',
+        thinkingBlocks: [
+          { type: 'thinking', thinking: 'plan', signature: 'sig-1' },
+          { type: 'redacted_thinking', data: 'opaque' },
+        ],
+        toolCalls: [{ id: 'tc_1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+      },
+      { role: 'tool', content: 'ok', toolCallId: 'tc_1' },
+      {
+        role: 'assistant',
+        content: 'legacy reply',
+        thinking: 'no signature captured',
+        thinkingBlocks: [{ type: 'thinking', thinking: 'no signature captured' }],
+      },
+      { role: 'user', content: 'continue' },
+    ]
+    await drain(new AnthropicAdapter(), req)
+
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    // signed thinking + redacted payload come before tool_use, in order
+    expect(body.messages[1].content).toEqual([
+      { type: 'thinking', thinking: 'plan', signature: 'sig-1' },
+      { type: 'redacted_thinking', data: 'opaque' },
+      { type: 'tool_use', id: 'tc_1', name: 'f', input: {} },
+    ])
+    // unsigned (legacy) thinking is skipped — the API would reject the block
+    expect(body.messages[3].content).toEqual([{ type: 'text', text: 'legacy reply' }])
+  })
+
+  it('uses the catalog output cap when maxTokens is unset (0)', async () => {
+    const req = baseRequest()
+    req.maxTokens = 0
+    req.thinking = false
+    await drain(new AnthropicAdapter(), req)
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    // claude-sonnet-4 catalog row: 64000 max output
+    expect(body.max_tokens).toBe(64000)
+  })
+
+  it('keeps max_tokens above the thinking budget and omits sampling params', async () => {
+    const req = baseRequest()
+    req.maxTokens = 0
+    req.thinking = true
+    req.reasoningEffort = 'high'
+    // A thinking-enabled tool loop carries signed blocks on its tool turns.
+    req.messages[2] = {
+      ...req.messages[2],
+      thinkingBlocks: [{ type: 'thinking', thinking: 'plan', signature: 'sig-1' }],
+    }
+    await drain(new AnthropicAdapter(), req)
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    expect(body.thinking).toEqual({ type: 'enabled', budget_tokens: 8192 })
+    expect(body.max_tokens).toBeGreaterThan(8192)
+    // temperature/top_p are incompatible with thinking
+    expect(body.temperature).toBeUndefined()
+    expect(body.top_p).toBeUndefined()
+  })
+
+  it('degrades legacy tool turns without signatures to non-thinking (no 400)', async () => {
+    const req = baseRequest()
+    req.thinking = true
+    req.reasoningEffort = 'high'
+    // baseRequest's assistant tool turn predates signature capture.
+    await drain(new AnthropicAdapter(), req)
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    expect(body.thinking).toBeUndefined()
+  })
+
+  it('omits sampling params for the newest Claude generations', async () => {
+    const req = baseRequest()
+    req.model = 'claude-opus-5'
+    req.temperature = 0.3
+    req.topP = 0.9
+    req.thinking = false
+    await drain(new AnthropicAdapter(), req)
+    const body = JSON.parse(llmFetchMock.mock.calls[0][1].body)
+    expect(body.temperature).toBeUndefined()
+    expect(body.top_p).toBeUndefined()
+  })
+})
+
+describe('AnthropicAdapter — streaming protocol', () => {
+  function sse(events: any[]): Response {
+    const text = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text))
+        controller.close()
+      },
+    })
+    return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+  }
+
+  it('captures thinking signatures and maps stop_reason to finishReason', async () => {
+    llmFetchMock.mockResolvedValue(sse([
+      { type: 'message_start', message: { usage: { input_tokens: 10 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'plan' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig-9' } },
+      { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tc_1', name: 'f' } },
+      { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } },
+      { type: 'message_stop' },
+    ]))
+
+    const chunks = await drain(new AnthropicAdapter(), baseRequest())
+    const done = chunks.find((c) => c.done)!
+    expect(done.thinkingBlocks).toEqual([{ type: 'thinking', thinking: 'plan', signature: 'sig-9' }])
+    expect(done.finishReason).toBe('tool_calls')
+    expect(done.toolCalls[0].function.name).toBe('f')
+    // live thinking text still streams for the UI
+    expect(chunks.some((c) => c.thinking === 'plan')).toBe(true)
+  })
+
+  it('maps max_tokens truncation to finishReason length', async () => {
+    llmFetchMock.mockResolvedValue(sse([
+      { type: 'message_start', message: { usage: { input_tokens: 10 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } },
+      { type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    ]))
+    const chunks = await drain(new AnthropicAdapter(), baseRequest())
+    expect(chunks.find((c) => c.done)!.finishReason).toBe('length')
+  })
+
+  it('surfaces in-stream error events instead of ending silently', async () => {
+    llmFetchMock.mockResolvedValue(sse([
+      { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } },
+    ]))
+    await expect(drain(new AnthropicAdapter(), baseRequest())).rejects.toThrow(/Overloaded/)
+  })
+})
+
+describe('AnthropicAdapter — model list', () => {
+  it('fetches the live /v1/models list', async () => {
+    llmFetchMock.mockResolvedValue(new Response(JSON.stringify({
+      data: [{ id: 'claude-new-1' }, { id: 'claude-new-2' }],
+      has_more: false,
+      last_id: 'claude-new-2',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+
+    const ids = await new AnthropicAdapter().fetchModels(config)
+    expect(ids).toEqual(['claude-new-1', 'claude-new-2'])
+    expect(llmFetchMock.mock.calls[0][0]).toBe('https://api.anthropic.com/v1/models?limit=1000')
+    expect(llmFetchMock.mock.calls[0][1].headers['x-api-key']).toBe('sk-ant-test')
+  })
+
+  it('falls back to the bundled catalog list when the endpoint is missing', async () => {
+    llmFetchMock.mockResolvedValue(new Response('not found', { status: 404 }))
+    const ids = await new AnthropicAdapter().fetchModels(config)
+    expect(ids.length).toBeGreaterThan(0)
+    expect(ids).toContain('claude-sonnet-4-5-20250929')
   })
 })

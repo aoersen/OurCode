@@ -176,8 +176,10 @@ export async function storeCachedResponse(
       chunks: chunks.map((c) => ({
         content: c.content,
         thinking: c.thinking,
+        thinkingBlocks: c.thinkingBlocks,
         done: c.done,
         toolCalls: c.toolCalls,
+        finishReason: c.finishReason,
         usage: c.usage,
       })),
     })

@@ -8,6 +8,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useChatStore } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 import type { WorkspaceCheckpoint } from '@shared/types'
 import { MONO } from './officeTheme'
 
@@ -72,20 +73,20 @@ export default function CheckpointCenterCard({ active = true }: { active?: boole
 
   // 项目基线不再挂在某个会话名下（删对话不丢基线），所以这里用 scope=baseline
   // 直接恢复；按钮只对总监会话显示，员工由 store 侧拒绝。
-  const restoreBaseline = () => {
-    if (!window.confirm(t('office.restoreBaselineConfirm'))) return
+  const restoreBaseline = async () => {
+    if (!(await askConfirm({ message: t('office.restoreBaselineConfirm'), variant: 'warning' }))) return
     void run(() => useChatStore.getState().restoreChanges({
       scope: 'baseline',
       sessionId: sessionId || undefined,
     }))
   }
 
-  const restoreTask = () => {
+  const restoreTask = async () => {
     if (!session?.targetMode || session.workerRole) {
       notify('当前会话不是一人公司任务，无法按任务恢复。')
       return
     }
-    if (!window.confirm(t('office.restoreTaskConfirm'))) return
+    if (!(await askConfirm({ message: t('office.restoreTaskConfirm'), variant: 'warning' }))) return
     void run(() => useChatStore.getState().restoreChanges({
       scope: 'task',
       sessionId: sessionId || undefined,
@@ -93,8 +94,8 @@ export default function CheckpointCenterCard({ active = true }: { active?: boole
     }))
   }
 
-  const restoreWorkspace = (cp: WorkspaceCheckpoint) => {
-    if (!window.confirm(t('office.restoreConfirm', { label: cp.label }))) return
+  const restoreWorkspace = async (cp: WorkspaceCheckpoint) => {
+    if (!(await askConfirm({ message: t('office.restoreConfirm', { label: cp.label }), variant: 'warning' }))) return
     void run(() => useChatStore.getState().restoreChanges({
       scope: 'checkpoint',
       sessionId: sessionId || undefined,

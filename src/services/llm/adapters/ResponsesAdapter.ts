@@ -165,9 +165,15 @@ export class ResponsesAdapter implements LLMAdapter {
             return
           }
 
-          // Provider-side error mid-stream
-          if (type === 'error' || type === 'response.failed') {
-            throw new Error(json.message || 'Responses API 流式请求失败')
+          // Provider-side error mid-stream. `response.failed` nests the reason
+          // under response.error; preserve its code/message so callers can
+          // recognize gateway rejections such as session_turn_limit_exceeded.
+          if (type === 'error' || type === 'response.failed' || json.error) {
+            const err = type === 'response.failed' ? json.response?.error ?? json.error : json.error
+            const errMessage = typeof err === 'string' ? err : err?.message
+            const code = typeof err === 'object' && err ? err.code : json.code
+            const message = errMessage || json.message || 'Responses API 流式请求失败'
+            throw new Error(code ? `${code}: ${message}` : message)
           }
         }
       }

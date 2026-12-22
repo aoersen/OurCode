@@ -5,6 +5,7 @@ import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { filterSlashCommands, buildSlashPrompt, getEditorSlashContext, getAllSlashCommands, SLASH_COMMANDS, SlashCommand } from '@/services/commands/slashCommands'
 import { takePendingVibeReplace } from '@/services/vibeReplace'
+import { promptText } from '@/services/prompts'
 import { useI18n } from '@/i18n/useI18n'
 import type { TranslationKey } from '@/i18n'
 import { useContextUsage } from '@/hooks/useContextUsage'
@@ -548,7 +549,12 @@ export default function ChatInput({
     // Vibe-and-Replace: combine the user's description with the stashed selection
     const vibe = takePendingVibeReplace()
     const base = vibe
-      ? `（Vibe 替换）请按我的要求改写下面的代码，直接输出替换后的完整新代码（单个代码块，不要解释）：\n\n要求: ${text}\n\n--- 当前选中代码 (${vibe.filePath}) ---\n\`\`\`${vibe.language}\n${vibe.text}\n\`\`\``
+      ? promptText('ui.vibeReplace', {
+          request: text,
+          filePath: vibe.filePath,
+          language: vibe.language,
+          selection: vibe.text,
+        })
       : text
     // Attached files travel as markdown links: [name](./relative/path) for
     // in-workspace paths (folders get a trailing slash), [name](abs) outside.

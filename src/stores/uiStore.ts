@@ -31,6 +31,8 @@ function applyThemeColor(color: string) {
  *  活动栏的面板；代码管理 / 文件变更跟随项目，在进入项目后的侧栏手风琴里。 */
 export type SettingsTab =
   | 'api'
+  | 'prompts'
+  | 'nolimits'
   | 'appearance'
   | 'editor'
   | 'shortcuts'
@@ -40,6 +42,7 @@ export type SettingsTab =
   | 'skills'
   | 'mcp'
   | 'claw'
+  | 'simulation'
 
 /** 打开设置时的定位目标（channel 只对「功能」tab 里的 Claw 区有意义）。
  *  sectionId 用于长页面（如「功能」）里的分区锚点：顶部菜单「扩展 → 插件」

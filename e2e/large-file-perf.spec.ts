@@ -57,17 +57,14 @@ test('large file: open time, keypress latency and responsiveness', async () => {
   page.on('crash', () => console.log('!! RENDERER CRASHED'))
   page.on('pageerror', (e) => console.log('[pageerror]', String(e).slice(0, 200)))
 
-  // Open the folder (Ctrl+O), wait for the file tree, auto-accept the "large
-  // file" confirmation, then click the target file in the tree.
+  // Open the folder (Ctrl+O), wait for the file tree, then click the target
+  // file in the tree and accept the "large file" confirmation dialog.
   await page.keyboard.press('Control+O')
   await page
     .waitForFunction(() => document.getElementById('file-tree-root')?.getAttribute('data-root-path'), null, {
       timeout: 15000,
     })
     .catch(() => {})
-  await page.evaluate(() => {
-    window.confirm = () => true
-  })
 
   const t0 = Date.now()
   await page.evaluate((file) => {
@@ -76,6 +73,7 @@ test('large file: open time, keypress latency and responsiveness', async () => {
     )
     ;(el as HTMLElement | undefined)?.click()
   }, fileName)
+  await page.getByTestId('confirm-dialog-confirm').click({ timeout: 15000 })
 
   // The model stays empty while chunks stream in (atomic load — VS Code style),
   // so "first non-empty length" is the moment the file finished loading.

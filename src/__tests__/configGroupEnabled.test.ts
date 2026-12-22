@@ -55,6 +55,7 @@ beforeEach(() => {
     activeConfigGroupId: 'a',
     models: [],
     modelsCache: {},
+    configLoadError: null,
     fetchModels,
   })
 })
@@ -110,5 +111,53 @@ describe('API 配置总开关', () => {
     await useConfigStore.getState().loadConfigGroups()
 
     expect(useConfigStore.getState().activeConfigGroupId).toBe('a')
+  })
+})
+
+describe('API 配置加载失败', () => {
+  it('读取失败时保留上一次的列表，并把错误暴露给设置页', async () => {
+    useConfigStore.setState({ configGroups: [makeGroup('a', true)], activeConfigGroupId: 'a', fetchModels })
+    mockApi.getConfigGroups.mockRejectedValueOnce(new Error('database is locked'))
+
+    await useConfigStore.getState().loadConfigGroups()
+
+    const state = useConfigStore.getState()
+    expect(state.configLoadError).toBe('database is locked')
+    // 读失败不等于配置被删：上一次成功加载的列表必须留着。
+    expect(state.configGroups.map((g) => g.id)).toEqual(['a'])
+  })
+
+  it('读取成功后清除上一次的错误', async () => {
+    useConfigStore.setState({ configLoadError: 'database is locked' })
+    mockApi.getConfigGroups.mockResolvedValueOnce([makeGroup('a', true)])
+
+    await useConfigStore.getState().loadConfigGroups()
+
+    expect(useConfigStore.getState().configLoadError).toBeNull()
+  })
+
+  it('保存后以主进程返回为准：新密钥落库后清掉 keyUnreadable 标记', async () => {
+    const unreadable = { ...makeGroup('a', true), apiKey: '', keyUnreadable: true }
+    useConfigStore.setState({ configGroups: [unreadable], activeConfigGroupId: 'a', fetchModels })
+    mockApi.saveConfigGroup.mockResolvedValueOnce({ ...unreadable, apiKey: 'sk-new', keyUnreadable: undefined })
+
+    await useConfigStore.getState().updateConfigGroup('a', { apiKey: 'sk-new' })
+
+    const group = useConfigStore.getState().configGroups.find((g) => g.id === 'a')!
+    expect(group.apiKey).toBe('sk-new')
+    expect(group.keyUnreadable).toBeUndefined()
+  })
+
+  it('未填新密钥时主进程保留原密文，界面状态也继续标记失效', async () => {
+    const unreadable = { ...makeGroup('a', true), apiKey: '', keyUnreadable: true }
+    useConfigStore.setState({ configGroups: [unreadable], activeConfigGroupId: 'a', fetchModels })
+    mockApi.saveConfigGroup.mockResolvedValueOnce({ ...unreadable, name: '改名' })
+
+    await useConfigStore.getState().updateConfigGroup('a', { name: '改名' })
+
+    const group = useConfigStore.getState().configGroups.find((g) => g.id === 'a')!
+    expect(group.name).toBe('改名')
+    expect(group.apiKey).toBe('')
+    expect(group.keyUnreadable).toBe(true)
   })
 })

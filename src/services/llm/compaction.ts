@@ -13,9 +13,10 @@
  */
 
 import { ApiConfigGroup, LLMToolCall } from '@/types'
-import { pickPrompt, promptLang } from '@/services/prompts'
+import { pickPrompt, promptLang, promptText } from '@/services/prompts'
 import { sendLLMRequest } from './LLMClient'
 import { DEFAULT_CONTEXT_WINDOW, getContextWindow } from './modelDefaults'
+import { isExactTurnLimitNotice } from './turnLimit'
 
 /** Marker prefix of the summary system message injected into requests. */
 export const SUMMARY_MARKER = '[上下文压缩]'
@@ -71,6 +72,10 @@ export interface CompactOptions {
   /** Tokens of the most-recent tail kept verbatim after compaction. Defaults to
    *  DEFAULT_KEEP_RECENT_RATIO of the context window, capped. */
   keepRecentTokens?: number
+  /** Turn-limit recovery only: cut the retained tail by the gateway's turn
+   *  budgets instead of the token budget. Undefined on every normal path, so
+   *  token-based compaction behavior is unchanged. */
+  keepRecentTurns?: { user: number; model: number }
   /** Request payload tokens that ride along OUTSIDE the messages array (the
    *  tool definitions/schemas attached to the request body). The message-sum
    *  estimate would otherwise undercount the real request by exactly this
@@ -148,10 +153,53 @@ export function findCompactionCutPoint(
   return 1
 }
 
+/**
+ * Cut point for gateway turn-limit recovery: keep the most recent work whose
+ * user/model counts still fit the gateway's budget. Only used when the caller
+ * explicitly passes `keepRecentTurns`; the normal token-budget cut above is
+ * untouched.
+ *
+ * A model reply counts as 1 + its tool-call declarations: the Responses wire
+ * format expands each tool call into its own function_call item, and some
+ * gateways count those items as model turns. Over-counting only makes the
+ * retained tail smaller, which is the safe direction here.
+ *
+ * The returned boundary never points at a `tool` message: if the turn budget
+ * lands mid-round-trip, it walks back to the assistant that owns the calls so
+ * `assistant tool_calls → tool outputs` stay together.
+ */
+export function findTurnBoundedCutPoint(
+  messages: CompactMessage[],
+  caps: { user: number; model: number },
+): number {
+  if (messages.length <= 1) return 0
+
+  let userTurns = 0
+  let modelTurns = 0
+  let boundary = messages.length
+  for (let i = messages.length - 1; i >= 1; i--) {
+    const m = messages[i]
+    const user = m.role === 'user' ? 1 : 0
+    const model = m.role === 'assistant' ? 1 + (m.toolCalls?.length ?? 0) : 0
+    if (userTurns + user > caps.user || modelTurns + model > caps.model) break
+    userTurns += user
+    modelTurns += model
+    boundary = i
+  }
+
+  // Always retain at least the newest message — a summary-only request would
+  // carry no user turn for the model to answer.
+  if (boundary >= messages.length) boundary = messages.length - 1
+
+  // Never start the retained tail with tool results.
+  while (boundary > 1 && messages[boundary].role === 'tool') boundary--
+
+  return boundary
+}
+
 export function buildSummaryBlock(summary: string): string {
-  return promptLang() === 'en'
-    ? `${SUMMARY_MARKER_EN} Earlier conversation was compacted into this summary; use it as background only:\n\n${summary}`
-    : `${SUMMARY_MARKER} 较早的对话已压缩为以下摘要，仅作背景参考：\n\n${summary}`
+  const marker = promptLang() === 'en' ? SUMMARY_MARKER_EN : SUMMARY_MARKER
+  return promptText('compaction.summaryBlock', { marker, summary })
 }
 
 /** True for the injected summary system message (filtered from summarizer
@@ -220,47 +268,17 @@ export function formatFileOps(readFiles: string[], editedFiles: string[]): strin
   return parts.join('\n\n')
 }
 
-const SUMMARIZE_SYSTEM_PROMPT_ZH = `你是对话历史压缩器。把用户提供的对话历史压缩成一段结构化的中文摘要，供后续对话作为背景参考。
-
-要求：
-- 保留：用户的核心目标、已完成的修改与决策、涉及的文件路径、未完成事项、todo 进度、计划状态、阻塞点、已知问题
-- 忽略：工具执行的中间细节、重复的探索过程、临时的猜测
-- 使用固定结构输出：
-## 目标
-## 关键细节
-## 工作状态（Completed / Active / Blocked）
-## 下一步
-## 相关文件
-- 只输出摘要本身，不要任何开场白或解释`
-
-const SUMMARIZE_SYSTEM_PROMPT_EN = `You compress conversation history. Condense the conversation provided by the user into a structured summary that later turns can use as background.
-
-Requirements:
-- Keep: the user's core goal, completed changes and decisions, affected file paths, unfinished items, todo progress, plan status, blockers, known issues
-- Drop: intermediate tool-execution details, repeated exploration, temporary guesses
-- Write the summary in the language of the conversation (English conversation → English summary)
-- Use this fixed structure:
-## Goal
-## Key details
-## Work status (Completed / Active / Blocked)
-## Next steps
-## Relevant files
-- Output only the summary itself — no preamble or explanation`
-
 function summarizeSystemPrompt(): string {
-  return promptLang() === 'en' ? SUMMARIZE_SYSTEM_PROMPT_EN : SUMMARIZE_SYSTEM_PROMPT_ZH
+  return promptText('compaction.summarizeSystem')
 }
 
 export function buildSummarizePrompt(anchor: string, history: string): { system: string; user: string } {
   const anchorBlock = anchor.trim()
-    ? pickPrompt(
-        `已有摘要（请基于它更新而非重写，保留仍为真的信息，删除已过时的信息）：\n${anchor.trim()}\n`,
-        `Existing summary (update it instead of rewriting; keep what is still true and drop what is outdated):\n${anchor.trim()}\n`,
-      )
+    ? promptText('compaction.existingSummary', { anchor: anchor.trim() })
     : ''
   return {
     system: summarizeSystemPrompt(),
-    user: pickPrompt(`${anchorBlock}对话历史：\n${history}`, `${anchorBlock}Conversation history:\n${history}`),
+    user: promptText('compaction.summarizeUser', { anchorBlock, history }),
   }
 }
 
@@ -369,7 +387,11 @@ export async function maybeCompact(opts: CompactOptions): Promise<CompactResult 
   // the older prefix. Using findKeepBoundary (last user message) here would
   // leave a long agent run un-compactable, because its last user message is the
   // run START. The token-budget cut slices mid-run at a safe boundary instead.
-  const boundary = findCompactionCutPoint(opts.messages, keepRecentTokens, opts.estimateTokens, estimateMessage)
+  // Turn-limit recovery opts into a turn-budget cut; every normal path leaves
+  // `keepRecentTurns` undefined and keeps the exact token-based behavior.
+  const boundary = opts.keepRecentTurns
+    ? findTurnBoundedCutPoint(opts.messages, opts.keepRecentTurns)
+    : findCompactionCutPoint(opts.messages, keepRecentTokens, opts.estimateTokens, estimateMessage)
   // Nothing before the cut point (system prompt only) — nothing to summarize.
   if (boundary <= 1) return null
 
@@ -405,6 +427,10 @@ export async function maybeCompact(opts: CompactOptions): Promise<CompactResult 
     return null
   }
   if (!summary.trim()) return null
+  // A relay can answer the summarizer with its own turn-limit notice. Never
+  // persist that as the session summary (exact gateway sentence only, so a
+  // normal summarizer output cannot match).
+  if (isExactTurnLimitNotice(summary)) return null
 
   // Append the deterministic read/edited file lists so the model keeps knowing
   // what it already touched after the raw tool results are summarized away.

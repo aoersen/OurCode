@@ -3,6 +3,7 @@ import {
   maybeCompact,
   findKeepBoundary,
   findCompactionCutPoint,
+  findTurnBoundedCutPoint,
   extractFileOps,
   formatFileOps,
   buildSummaryBlock,
@@ -340,5 +341,92 @@ describe('maybeCompact per-message estimator', () => {
         est(m.content || '') + (m.toolCalls?.length ? est(JSON.stringify(m.toolCalls)) : 0),
     }))
     expect(withToolCalls).not.toBeNull()
+  })
+})
+
+describe('findTurnBoundedCutPoint (turn-limit recovery)', () => {
+  it('keeps a recent tail that fits the user/model turn caps', () => {
+    const msgs: CompactMessage[] = [
+      sys,
+      user('u1'), assistant('a1'),
+      user('u2'), assistant('a2'),
+      user('u3'), assistant('a3'),
+      user('u4'), assistant('a4'),
+    ]
+    // 2 user + 2 model turns → keep u3/a3/u4/a4, summarize u1/a1/u2/a2.
+    expect(findTurnBoundedCutPoint(msgs, { user: 2, model: 2 })).toBe(5)
+  })
+
+  it('never starts the retained tail on a tool result', () => {
+    const msgs: CompactMessage[] = [
+      sys,
+      user('u1'),
+      assistant('a1'),
+      { role: 'tool' as const, content: 't1' },
+      user('u2'),
+      assistant('a2'),
+      { role: 'tool' as const, content: 't2' },
+    ]
+    // Walk back: t2 + a2 + u2 + t1 fit, then a1 would add one model turn over
+    // the cap; the cut lands on t1 and walks back to a1 so call + output stay
+    // paired.
+    const cut = findTurnBoundedCutPoint(msgs, { user: 1, model: 1 })
+    expect(cut).toBe(2)
+    expect(msgs[cut].role).toBe('assistant')
+  })
+
+  it('counts each tool call, so a big tool round cannot silently fit the budget', () => {
+    const msgs: CompactMessage[] = [
+      sys,
+      user('u1'),
+      {
+        role: 'assistant',
+        content: 'a1',
+        toolCalls: [tc('read_file', { path: '/a' }), tc('read_file', { path: '/b' })],
+      },
+      { role: 'tool' as const, content: 't1' },
+      user('u2'),
+    ]
+    // Without counting the two calls the cut would reach index 1 (nothing to
+    // summarize). Counting them trips the model cap at the assistant, leaving
+    // u1 to be summarized.
+    expect(findTurnBoundedCutPoint(msgs, { user: 10, model: 2 })).toBe(2)
+  })
+
+  it('returns 1 when the whole history already fits', () => {
+    expect(findTurnBoundedCutPoint([sys, user('u1'), assistant('a1')], { user: 6, model: 30 })).toBe(1)
+  })
+})
+
+describe('maybeCompact turn-limit mode', () => {
+  it('uses the turn-bounded tail instead of the token budget', async () => {
+    const messages: CompactMessage[] = [
+      sys,
+      user('u1'), assistant('a1'),
+      user('u2'), assistant('a2'),
+      user('u3'), assistant('a3'),
+      user('current'),
+    ]
+    const result = await maybeCompact(baseOpts({
+      messages,
+      force: true,
+      keepRecentTurns: { user: 2, model: 1 },
+    }))
+    expect(result).not.toBeNull()
+    // Tail = [u3, a3, current]; the older four messages are summarized.
+    expect(result!.messages.map((m) => m.role)).toEqual(['system', 'system', 'user', 'assistant', 'user'])
+    expect(result!.messages[2]).toEqual(user('u3'))
+    expect(result!.boundaryCount).toBe(4)
+  })
+
+  it('rejects a summarizer that returns the gateway turn-limit notice', async () => {
+    const notice =
+      'This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.'
+    const result = await maybeCompact(baseOpts({
+      force: true,
+      keepRecentTokens: 1,
+      summarize: async () => notice,
+    }))
+    expect(result).toBeNull()
   })
 })

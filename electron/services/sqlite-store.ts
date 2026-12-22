@@ -20,6 +20,14 @@ function parseJsonField<T>(value: string | null | undefined, fallback: T): T {
   }
 }
 
+/** custom_headers 必须是对象：坏 JSON / null / 数组一律退回空表，避免一条脏
+ *  数据把整条配置（乃至整张配置表）的读取带崩。 */
+function parseHeaders(value: string | null | undefined): Record<string, string> {
+  const parsed = parseJsonField<unknown>(value, {})
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  return parsed as Record<string, string>
+}
+
 /** Minimal message shape the tool-call backfill needs. */
 interface ToolPairingMessage {
   role: string
@@ -74,6 +82,9 @@ function mapMessageRow(msg: any): ChatMessage {
   const attachments = parseJsonField<ChatMessage['attachments']>(
     msg.attachments ? msg.attachments : '', undefined,
   )
+  const thinkingBlocks = parseJsonField<ChatMessage['thinkingBlocks']>(
+    msg.thinking_blocks ? msg.thinking_blocks : '', undefined,
+  )
   return {
     id: msg.id,
     role: msg.role,
@@ -83,6 +94,7 @@ function mapMessageRow(msg: any): ChatMessage {
     tokenCount: msg.token_count,
     attachments: attachments?.length ? attachments : undefined,
     thinking: msg.thinking ? msg.thinking : undefined,
+    thinkingBlocks: thinkingBlocks?.length ? thinkingBlocks : undefined,
     editedAt: msg.edited_at || undefined,
     toolCalls: toolCalls?.length ? toolCalls : undefined,
     toolResults: toolResults?.length ? toolResults : undefined,
@@ -212,6 +224,11 @@ export class SQLiteStore {
     // stored copy when a later save arrives without it.
     if (!msgColumns.some((c: any) => c.name === 'attachments')) {
       this.db.exec("ALTER TABLE chat_messages ADD COLUMN attachments TEXT DEFAULT '[]'")
+    }
+    // Raw signed thinking blocks (Anthropic tool-use turns must replay them
+    // verbatim; losing the signature on restart makes the next request a 400).
+    if (!msgColumns.some((c: any) => c.name === 'thinking_blocks')) {
+      this.db.exec("ALTER TABLE chat_messages ADD COLUMN thinking_blocks TEXT DEFAULT ''")
     }
     // Reverted files carry the AI-written forward snapshot (restore_content /
     // restore_existed) and the source message id so a revert can be undone
@@ -393,6 +410,7 @@ export class SQLiteStore {
         context_files TEXT DEFAULT '[]',
         token_count INTEGER DEFAULT 0,
         thinking TEXT DEFAULT '',
+        thinking_blocks TEXT DEFAULT '',
         tool_calls TEXT DEFAULT '[]',
         tool_results TEXT DEFAULT '[]',
         tool_call_id TEXT DEFAULT '',
@@ -551,16 +569,34 @@ export class SQLiteStore {
   getConfigGroups(): ApiConfigGroup[] {
     const rows = this.db.prepare('SELECT * FROM api_config_groups ORDER BY sort_order ASC, created_at DESC').all() as any[]
 
-    return rows.map(row => ({
-      id: row.id,
-      name: row.name,
-      baseUrl: row.base_url,
-      apiKey: this.crypto.decrypt(row.api_key_encrypted),
-      systemPrompt: row.system_prompt,
-      defaultModel: row.default_model,
-      provider: row.provider,
+    return rows.map(row => {
+      // 一把解不开的密钥不能连坐整张配置表：以前这里直接 throw，会让
+      // store:getConfigGroups 整个 IPC 失败，渲染层只剩空列表——看起来就像
+      // 「API 配置全丢了」。真实场景是 userData 从另一台电脑拷来、重装系统后
+      // MachineGuid 变了，密文永远解不开；组本身（地址/模型/请求头）仍然可用，
+      // 标记出来让设置页提示重新填写即可。
+      let apiKey = ''
+      let keyUnreadable = false
+      try {
+        apiKey = this.crypto.decrypt(row.api_key_encrypted)
+      } catch {
+        keyUnreadable = true
+        console.warn(
+          `[config] 配置「${row.name}」(${row.id}) 的 API 密钥无法在当前电脑解密（可能来自另一台电脑或系统已重装），需要重新填写`,
+        )
+      }
+      return {
+        id: row.id,
+        name: row.name,
+        baseUrl: row.base_url,
+        apiKey,
+        keyUnreadable: keyUnreadable || undefined,
+        systemPrompt: row.system_prompt,
+        defaultModel: row.default_model,
+        provider: row.provider,
         apiFormat: row.api_format || undefined,
-        customHeaders: JSON.parse(row.custom_headers || '{}'),
+        // 同样按行隔离：一个坏掉的 JSON 字段不能把整条配置（乃至整张表）藏起来。
+        customHeaders: parseHeaders(row.custom_headers),
         color: row.color || undefined,
         sortOrder: row.sort_order || 0,
         skipTlsVerify: !!row.skip_tls_verify,
@@ -568,15 +604,34 @@ export class SQLiteStore {
         enabled: row.enabled === 0 || row.enabled === '0' ? false : true,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
-    }))
+      }
+    })
   }
 
   saveConfigGroup(group: Omit<ApiConfigGroup, 'createdAt' | 'updatedAt'> & { id?: string }): ApiConfigGroup {
     const id = group.id || uuidv4()
     const now = Date.now()
-    const encryptedKey = this.crypto.encrypt(group.apiKey)
 
-    const existing = this.db.prepare('SELECT id FROM api_config_groups WHERE id = ?').get(id)
+    const existing = this.db.prepare(
+      'SELECT id, api_key_encrypted, created_at FROM api_config_groups WHERE id = ?',
+    ).get(id) as { id: string; api_key_encrypted: Buffer; created_at: number } | undefined
+
+    // 只改名字/地址时，渲染层带回来的是空 key。如果库里已有的密文在当前电脑
+    // 解不开，重新加密空串会把唯一一份密文覆盖掉——换回原电脑也救不回来。
+    // 判定不看调用方是否带 keyUnreadable 标记，而是直接试解一次：解不开且没有
+    // 新 key → 保留原密文；用户真填了新 key 才替换。
+    let storedKeyReadable = true
+    if (existing) {
+      try {
+        this.crypto.decrypt(existing.api_key_encrypted)
+      } catch {
+        storedKeyReadable = false
+      }
+    }
+    const keepStoredKey = existing !== undefined && !storedKeyReadable && !(group.apiKey ?? '').trim()
+    const encryptedKey = keepStoredKey && existing !== undefined
+      ? existing.api_key_encrypted
+      : this.crypto.encrypt(group.apiKey ?? '')
 
     if (existing) {
       this.db.prepare(`
@@ -629,8 +684,12 @@ export class SQLiteStore {
     return {
       ...group,
       id,
+      apiKey: group.apiKey ?? '',
+      // 只有「保留了无法解密的旧密文」时才继续报告不可读；一旦用户填了新 key，
+      // 组就恢复为正常状态。
+      keyUnreadable: keepStoredKey || undefined,
       enabled: group.enabled !== false,
-      createdAt: existing ? (this.db.prepare('SELECT created_at FROM api_config_groups WHERE id = ?').get(id) as any).created_at : now,
+      createdAt: existing ? existing.created_at : now,
       updatedAt: now,
     }
   }
@@ -731,6 +790,7 @@ export class SQLiteStore {
             contextFiles: msg.contextFiles || [],
             tokenCount: msg.tokenCount || 0,
             thinking: msg.thinking ? msg.thinking : undefined,
+            thinkingBlocks: msg.thinkingBlocks?.length ? msg.thinkingBlocks : undefined,
             editedAt: msg.editedAt || undefined,
             toolCalls: msg.toolCalls?.length ? msg.toolCalls : undefined,
             toolResults: msg.toolResults?.length ? msg.toolResults : undefined,
@@ -916,8 +976,8 @@ export class SQLiteStore {
     // save. Upserting keeps unchanged rows intact and only deletes rows that
     // disappeared from the incoming list (message deleted / history edited).
     const upsertMsg = this.db.prepare(`
-      INSERT INTO chat_messages (id, session_id, role, content, sort_order, context_files, token_count, thinking, tool_calls, tool_results, tool_call_id, attachments, edited_at, request_started_at, request_duration_ms, request_tokens_in, request_tokens_out, ttft_ms, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO chat_messages (id, session_id, role, content, sort_order, context_files, token_count, thinking, thinking_blocks, tool_calls, tool_results, tool_call_id, attachments, edited_at, request_started_at, request_duration_ms, request_tokens_in, request_tokens_out, ttft_ms, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         session_id = excluded.session_id,
         role = excluded.role,
@@ -926,6 +986,7 @@ export class SQLiteStore {
         context_files = excluded.context_files,
         token_count = excluded.token_count,
         thinking = excluded.thinking,
+        thinking_blocks = excluded.thinking_blocks,
         tool_calls = excluded.tool_calls,
         tool_results = excluded.tool_results,
         -- A save that carries no id (message loaded by an old renderer) must not
@@ -954,6 +1015,7 @@ export class SQLiteStore {
             JSON.stringify(msg.contextFiles),
             msg.tokenCount,
             msg.thinking ? msg.thinking : '',
+            msg.thinkingBlocks?.length ? JSON.stringify(msg.thinkingBlocks) : '',
             JSON.stringify(msg.toolCalls || []),
             JSON.stringify(msg.toolResults || []),
             msg.toolCallId || '',

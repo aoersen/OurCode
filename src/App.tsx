@@ -3,6 +3,7 @@ import MainLayout from './components/Layout/MainLayout'
 import ErrorBoundary from './components/Common/ErrorBoundary'
 import SessionEventNotifier from './components/Common/SessionEventNotifier'
 import PromptDialogHost from './components/Common/PromptDialog'
+import ConfirmDialogHost from './components/Common/ConfirmDialogHost'
 import OnboardingModal from './components/Onboarding/OnboardingModal'
 import RestoreBackupsModal from './components/Editor/RestoreBackupsModal'
 import type { BackupEntry } from '@shared/types'
@@ -19,7 +20,7 @@ import { initClawBridge } from './services/claw/clawBridge'
 import { initOfficeClawRelay } from './services/office/clawRelay'
 import { registerCoreCommands } from './services/commands/coreCommands'
 import { setLocale, resolveLocale, getSystemLocale, type LanguagePreference } from './i18n'
-import { setPromptLanguage, type PromptLanguage } from './services/prompts'
+import { setPromptLanguage, setCustomPrompts, type PromptLanguage } from './services/prompts'
 import { IS_OFFICE } from './utils/windowMode'
 
 export default function App() {
@@ -53,7 +54,17 @@ export default function App() {
   const promptLanguage = useEditorStore((s) => s.preferences.promptLanguage)
   useEffect(() => {
     setPromptLanguage((promptLanguage ?? 'zh-CN') as PromptLanguage)
+    // Built-in AI command prompts follow the prompt language — rebuild them.
+    useAICommandsStore.getState().loadCommands()
   }, [promptLanguage])
+
+  // User-edited built-in prompts (Settings → 自定义提示词). Synced here so every
+  // prompt builder resolves the latest overrides on the next call.
+  const customPrompts = useEditorStore((s) => s.preferences.customPrompts)
+  useEffect(() => {
+    setCustomPrompts(customPrompts)
+    useAICommandsStore.getState().loadCommands()
+  }, [customPrompts])
 
   useEffect(() => {
     const hasCompleted = localStorage.getItem('hasCompletedOnboarding')
@@ -139,6 +150,7 @@ export default function App() {
     <ErrorBoundary>
       <SessionEventNotifier />
       <PromptDialogHost />
+      <ConfirmDialogHost />
       <MainLayout />
       {ready && showOnboarding && <OnboardingModal onComplete={handleOnboardingComplete} />}
       {ready && pendingBackups.length > 0 && (

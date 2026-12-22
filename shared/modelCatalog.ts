@@ -144,9 +144,11 @@ export function getCatalogModel(modelId: string): CatalogModel | undefined {
     let bestPrefix: string | undefined
     let bestReverse: string | undefined
     for (const key of lowerIndex.keys()) {
-      if (normalized.startsWith(`${key}-`) || normalized.startsWith(`${key}.`)) {
+      // '@' is the catalog's variant separator (`claude-opus-5@default`), so a
+      // bare user-typed id must match it like '-' or '.'.
+      if (normalized.startsWith(`${key}-`) || normalized.startsWith(`${key}.`) || normalized.startsWith(`${key}@`)) {
         if (!bestPrefix || key.length > bestPrefix.length) bestPrefix = key
-      } else if (key.startsWith(`${normalized}-`) || key.startsWith(`${normalized}.`)) {
+      } else if (key.startsWith(`${normalized}-`) || key.startsWith(`${normalized}.`) || key.startsWith(`${normalized}@`)) {
         if (!bestReverse || key.length < bestReverse.length) bestReverse = key
       }
     }

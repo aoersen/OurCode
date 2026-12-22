@@ -171,6 +171,11 @@ export interface ConfigState {
   favoriteModelIds: string[]
   modelsCache: Record<string, { models: string[]; timestamp: number }> // groupId -> cached models
   modelsError: string | null // error message from last model fetch
+  /**
+   * 上一次 loadConfigGroups 的失败原因（成功即清空）。设置页据此显示横幅：
+   * 以前加载失败只打 console.error，界面呈现空列表，用户会误以为配置被删了。
+   */
+  configLoadError: string | null
   customModels: CustomModel[] // user-added custom models
 
   // Actions
@@ -252,6 +257,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   favoriteModelIds: JSON.parse(localStorage.getItem('favoriteModelIds') || '[]'),
   modelsCache: loadModelsCache(),
   modelsError: null,
+  configLoadError: null,
   customModels: JSON.parse(localStorage.getItem('customModels') || '[]'),
 
   loadConfigGroups: async () => {
@@ -264,7 +270,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
           apiKey: await resolveEnvVars(g.apiKey),
         }))
       )
-      set({ configGroups: resolvedGroups })
+      set({ configGroups: resolvedGroups, configLoadError: null })
       // Restore / repair the active config group.
       //  - First load: restore the last used group, but never a disabled one.
       //  - Later reloads: a group selected in this session wins, unless it was
@@ -287,7 +293,11 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         set({ activeConfigGroupId: fallback ? fallback.id : null })
       }
     } catch (error) {
-      console.error('加载配置组失败:', error instanceof Error ? error.message : 'Unknown error')
+      const message = error instanceof Error ? error.message : String(error)
+      console.error('加载配置组失败:', message)
+      // 不清空 configGroups：读失败不代表已保存的配置没了（通常是 DB 被占用/
+      // 损坏），保留上一次成功加载的列表，并把原因交给设置页展示。
+      set({ configLoadError: message })
     }
   },
 
@@ -331,9 +341,12 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       ...updates,
       apiKey: updates.apiKey !== undefined ? (updates.apiKey || '').trim() : group.apiKey,
     }
-    await window.electronAPI.saveConfigGroup(updated)
+    // Use what the store actually persisted: for an unreadable-key group saved
+    // without a new key it keeps the original ciphertext and still reports
+    // keyUnreadable, so the UI must not pretend the key is fine now.
+    const saved = await window.electronAPI.saveConfigGroup(updated)
     set((s) => ({
-      configGroups: s.configGroups.map((g) => (g.id === id ? updated : g)),
+      configGroups: s.configGroups.map((g) => (g.id === id ? saved : g)),
     }))
     // A default model edited in Settings is an explicit choice for this
     // provider: the model remembered from an earlier picker interaction must
@@ -642,6 +655,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       favoriteModelIds: [],
       modelsCache: {},
       modelsError: null,
+      configLoadError: null,
       customModels: [],
     })
   },

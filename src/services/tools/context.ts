@@ -14,7 +14,7 @@
  */
 
 import { listSkills, buildSkillIndex } from '@/services/skills/skillManager'
-import { pickPrompt, promptLang } from '@/services/prompts'
+import { promptLang, promptText, getPromptOverridesRevision } from '@/services/prompts'
 import { BINARY_FILE_RE, looksBinaryText } from './binary'
 
 const SOURCE_EXTENSIONS = '*.ts,*.tsx,*.js,*.jsx,*.mjs,*.cjs,*.py,*.go,*.rs,*.java,*.kt,*.c,*.cpp,*.h,*.hpp,*.cs,*.rb,*.php,*.swift,*.vue,*.svelte,*.html,*.css,*.scss,*.json,*.yaml,*.yml,*.sql,*.sh,*.md,*.toml,*.ini'
@@ -144,7 +144,7 @@ export async function retrieveRelevantContext(
   // so cache the final block (empty hits included, so a hitless query doesn't
   // re-walk the project on the next message either).
   // Prompt-language switches change the block's wrapper text, so it is part of the key.
-  const cacheKey = `${promptLang()}\u0000${rootPath}\u0000${keywords.join(' ')}\u0000${contextFiles.join('\u0001')}`
+  const cacheKey = `${promptLang()}\u0000${getPromptOverridesRevision()}\u0000${rootPath}\u0000${keywords.join(' ')}\u0000${contextFiles.join('\u0001')}`
   const cached = retrievalCache.get(cacheKey)
   if (cached && Date.now() - cached.t < RETRIEVAL_CACHE_TTL_MS) return cached.text
 
@@ -235,10 +235,7 @@ export async function retrieveRelevantContext(
 
   const text = lines.length === 0
     ? ''
-    : pickPrompt(
-        `\n\n<retrieved_context>\n以下是工作区中与本次请求相关的文件（自动检索）：\n${lines.join('\n')}\n</retrieved_context>`,
-        `\n\n<retrieved_context>\nWorkspace files relevant to this request (auto-retrieved):\n${lines.join('\n')}\n</retrieved_context>`,
-      )
+    : '\n\n' + promptText('context.retrievedContext', { lines: lines.join('\n') })
   // 空结果也缓存——命中为空的查询同样省掉下一次的全项目遍历。
   // 写前淘汰过期项，防止长会话里不同关键词集撑爆 Map（缓存只对 60s 内有效）。
   if (retrievalCache.size >= 500) {
@@ -269,12 +266,14 @@ async function readFileSnippet(path: string): Promise<string | null> {
 /**
  * Rule file names loaded from the workspace root. OurCode's own names come
  * first, then the cross-tool standards — so a repo that only carries an
- * `AGENTS.md` (or was previously used with Cursor / Windsurf) gets its rules
- * picked up with no migration step.
+ * `AGENTS.md` / `CLAUDE.md` (or was previously used with Cursor / Windsurf)
+ * gets its rules picked up with no migration step. `CLAUDE.md` is Claude
+ * Code's convention; when both files exist AGENTS.md wins to avoid injecting
+ * the same instructions twice.
  */
 const RULES_FILE_NAMES = [
   '.ourcoderules', 'rules.json', 'RULES.md',
-  'AGENTS.md',
+  'AGENTS.md', 'CLAUDE.md',
   '.cursorrules', '.windsurfrules',
 ]
 
@@ -283,8 +282,11 @@ const RULES_FILE_NAMES = [
 // inflates the prefix and eats the cache savings; cap each file and say so.
 const MAX_RULES_FILE_CHARS = 20000
 
-// How far up from the active file to look for directory-level AGENTS.md.
+// How far up from the active file to look for directory-level rule files.
 const MAX_NESTED_RULES_LEVELS = 5
+
+/** Directory rule files probed per level, in priority order. */
+const NESTED_RULE_FILE_NAMES = ['AGENTS.md', 'CLAUDE.md']
 
 function normalizeSlashes(p: string): string {
   return p.replace(/\\/g, '/')
@@ -305,10 +307,17 @@ async function collectNestedRulePaths(rootPath: string, activeFilePath?: string)
   const found: string[] = []
   let dir = file.slice(0, file.lastIndexOf('/'))
   for (let i = 0; i < MAX_NESTED_RULES_LEVELS && dir.length > root.length; i++) {
-    try {
-      const s = await stat(dir + '/AGENTS.md')
-      if (s) found.unshift(dir + '/AGENTS.md')
-    } catch { /* missing */ }
+    for (const name of NESTED_RULE_FILE_NAMES) {
+      const candidate = `${dir}/${name}`
+      try {
+        const s = await stat(candidate)
+        if (s) {
+          found.unshift(candidate)
+          // AGENTS.md wins over CLAUDE.md at the same level (no duplicate rules).
+          break
+        }
+      } catch { /* missing */ }
+    }
     dir = dir.slice(0, dir.lastIndexOf('/'))
   }
   return found
@@ -316,10 +325,7 @@ async function collectNestedRulePaths(rootPath: string, activeFilePath?: string)
 
 function capRules(text: string): string {
   if (text.length <= MAX_RULES_FILE_CHARS) return text
-  return text.slice(0, MAX_RULES_FILE_CHARS) + pickPrompt(
-    '\n…（该规则文件已截断，需要完整内容请用 read_file 读取）',
-    '\n…(this rules file was truncated; use read_file to read the full content)',
-  )
+  return text.slice(0, MAX_RULES_FILE_CHARS) + '\n' + promptText('context.rulesTruncated')
 }
 
 /**
@@ -338,7 +344,7 @@ export async function loadWorkspaceKnowledge(rootPath: string): Promise<string> 
   if (!rootPath) return ''
   // The wrapper text and the built-in skill index follow the prompt language,
   // so the cache key must too.
-  const key = `${promptLang()}\u0000${rootPath}`
+  const key = `${promptLang()}\u0000${getPromptOverridesRevision()}\u0000${rootPath}`
   try {
     const { stat } = window.electronAPI
     const rootRulePaths = RULES_FILE_NAMES.map((f) => joinPath(rootPath, f))
@@ -359,9 +365,14 @@ export async function loadWorkspaceKnowledge(rootPath: string): Promise<string> 
     if (cached && cached.mtime >= newest) return cached.text
 
     const parts: string[] = []
+    let hasAgentsMd = false
     for (const p of rootRulePaths) {
+      const isClaudeMd = p.replace(/\\/g, '/').endsWith('/CLAUDE.md')
+      if (isClaudeMd && hasAgentsMd) continue
       const text = (await tryReadFile(p)).trim()
-      if (text) parts.push(capRules(text))
+      if (!text) continue
+      parts.push(capRules(text))
+      if (p.replace(/\\/g, '/').endsWith('/AGENTS.md')) hasAgentsMd = true
     }
     const skillIndex = await buildSkillIndex(rootPath)
     if (skillIndex) parts.push(skillIndex)
@@ -389,10 +400,8 @@ export async function buildActiveFileRulesBlock(rootPath: string, activeFilePath
     for (const p of nestedRulePaths) {
       const text = (await tryReadFile(p)).trim()
       if (!text) continue
-      parts.push(pickPrompt(
-        `以下规则来自 ${normalizeSlashes(p).slice(root.length + 1)}，适用于该目录下的文件：\n\n${capRules(text)}`,
-        `The following rules come from ${normalizeSlashes(p).slice(root.length + 1)} and apply to files in that directory:\n\n${capRules(text)}`,
-      ))
+      const relativePath = normalizeSlashes(p).slice(root.length + 1)
+      parts.push(promptText('context.activeFileRules', { relativePath, text: capRules(text) }))
     }
     return parts.length ? `\n\n<directory_rules>\n${parts.join('\n\n')}\n</directory_rules>` : ''
   } catch {

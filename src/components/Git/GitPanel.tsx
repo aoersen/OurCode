@@ -14,7 +14,7 @@ import {
 } from '@/utils/gitStatus'
 import PullRequestSection from './PullRequestSection'
 import { useI18n } from '@/i18n/useI18n'
-import { pickPrompt } from '@/services/prompts'
+import { promptText } from '@/services/prompts'
 import { askText } from '@/components/Common/PromptDialog'
 
 interface GitCommit {
@@ -730,19 +730,13 @@ export default function GitPanel() {
         const diff =
           diffText ||
           gitStatus.map((s) => `${s.status === 'untracked' ? t('git.newFile') : s.status} ${s.file}`).join('\n')
-        const prompt = pickPrompt(
-          `请根据以下 git 变更生成一条简洁的提交信息（一行，中文，不要引号，不要前缀 emoji）：\n\n${diff.slice(0, 12000)}`,
-          `Generate a concise commit message from the following git changes (one line, English, no quotes, no leading emoji):\n\n${diff.slice(0, 12000)}`,
-        )
+        const prompt = promptText('git.commitUser', { diff: diff.slice(0, 12000) })
         const req = {
           model: configGroup.defaultModel,
           messages: [
             {
               role: 'system' as const,
-              content: pickPrompt(
-                '你是一个 git 提交信息生成器，只输出一行提交信息。',
-                'You generate git commit messages. Output exactly one line of commit message.',
-              ),
+              content: promptText('git.commitSystem'),
             },
             { role: 'user' as const, content: prompt },
           ],

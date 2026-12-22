@@ -18,16 +18,65 @@
  * user input, so the delegation tree stays bounded.
  */
 
-import { pickPrompt } from '@/services/prompts'
+import { pickPrompt, promptText } from '@/services/prompts'
 
-const AGENT_DIRS = ['.ourcode/agents']
+/** Workspace directories scanned for definition files, highest priority first. */
+const WORKSPACE_AGENT_DIRS: Array<{ dir: string; origin: AgentFileOrigin }> = [
+  { dir: '.ourcode/agents', origin: 'ourcode' },
+  // Claude Code subagent definitions: imported with a tool-name translation
+  // (Read/Grep/Bash → our tools); `.ourcode/agents` wins on a name collision.
+  { dir: '.claude/agents', origin: 'claude' },
+]
+
+type AgentFileOrigin = 'ourcode' | 'claude'
+
+export interface AgentFileCandidate {
+  path: string
+  name: string
+  source: 'workspace' | 'global'
+  origin: AgentFileOrigin
+}
+
+/**
+ * Claude Code tool names → OurCode tool names. Unknown tools are dropped (a
+ * Claude-only tool must not silently become "all tools"); a definition whose
+ * list maps to nothing degrades to the read-only set.
+ */
+const CLAUDE_TOOL_MAP: Record<string, string> = {
+  read: 'read_file',
+  readfile: 'read_file',
+  readmultiplefiles: 'read_multiple_files',
+  write: 'write_file',
+  writefile: 'write_file',
+  edit: 'edit_file',
+  multiedit: 'multi_edit_file',
+  notebookedit: 'write_file',
+  bash: 'run_command',
+  bashoutput: 'read_terminal_output',
+  killbash: 'stop_terminal',
+  killterminal: 'stop_terminal',
+  glob: 'search_files',
+  grep: 'search_in_files',
+  ls: 'list_directory',
+  webfetch: 'read_url',
+  websearch: 'web_search',
+}
+
+/** Translate a Claude `tools:` list into our allowlist (undefined = inherit). */
+function mapClaudeTools(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined
+  const mapped = (parseArray(raw) || [])
+    .map((name) => CLAUDE_TOOL_MAP[name.toLowerCase().replace(/[^a-z]/g, '')])
+    .filter((name): name is string => !!name)
+  return Array.from(new Set(mapped))
+}
 
 /** MCP 授权值：'all' 哨兵（全部服务器，含未来新装）或服务器名清单（mcp_config.json 的 key）。 */
 export type McpGrantSpec = 'all' | string[]
 
 /** 授权面写保护：这些路径只归用户/看板修改，员工与子智能体一律拒绝写。
  *  company.json 是 MCP 授权文件、agents/ 是角色定义——写它们等于自我提权。 */
-const AUTH_WRITE_PROTECTED = ['.ourcode/company.json', '.ourcode/agents']
+const AUTH_WRITE_PROTECTED = ['.ourcode/company.json', '.ourcode/agents', '.claude/agents', '.claude/commands']
 
 /** Tools that never get executed by a subagent, regardless of allowlist. */
 export const CONTROL_TOOLS = new Set([
@@ -96,24 +145,14 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
   return {
   'code-reviewer': {
     description: pickPrompt('只读代码审查专家', 'Read-only code reviewer'),
-    systemPrompt: pickPrompt(
-      '你是「code-reviewer」子智能体，负责对代码进行结构化审查。你只读代码并输出审查报告，绝不修改任何文件。' +
-        '每个发现必须标注 文件:行号 并给出可操作的修复建议，按 严重/一般/建议 分级汇总。',
-      'You are the "code-reviewer" subagent. Review code structurally, read only, and never modify any file. ' +
-        'Every finding must cite file:line and include an actionable fix, grouped by severity (critical / major / suggestion).',
-    ),
+    systemPrompt: promptText('subagent.codeReviewer'),
     tools: ['read_file', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files'],
     maxIterations: 6,
     temperature: 0.1,
   },
   'test-generator': {
     description: pickPrompt('单元测试生成器', 'Unit-test generator'),
-    systemPrompt: pickPrompt(
-      '你是「test-generator」子智能体，负责为目标代码编写并运行单元测试。' +
-        '遵循项目既有测试框架与风格；可以修改测试文件，但默认不修改被测源码；测试必须可重复运行并全部通过。',
-      'You are the "test-generator" subagent. Write and run unit tests for the target code. ' +
-        'Follow the project\'s existing test framework and style; you may modify test files but not the code under test by default; tests must be repeatable and fully passing.',
-    ),
+    systemPrompt: promptText('subagent.testGenerator'),
     tools: [
       'read_file', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'write_file', 'edit_file', 'create_directory', 'run_command', 'read_terminal_output', 'stop_terminal',
@@ -124,12 +163,7 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
   },
   'researcher': {
     description: pickPrompt('信息检索与调研员', 'Research and information retrieval'),
-    systemPrompt: pickPrompt(
-      '你是「researcher」子智能体，负责检索代码与网络信息并整理调研结论。' +
-        '引用来源（文件路径或 URL）必须可追溯；不确定的信息明确标注，不得臆造。',
-      'You are the "researcher" subagent. Search the codebase and the web, then organize your findings. ' +
-        'Every cited source (file path or URL) must be traceable; explicitly mark uncertain information and never fabricate.',
-    ),
+    systemPrompt: promptText('subagent.researcher'),
     tools: [
       'read_file', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -146,16 +180,7 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
   // instead of the unrestricted generic definition).
   'requirement-analyst': {
     description: pickPrompt('需求分析师（目标模式）', 'Requirements analyst (target mode)'),
-    systemPrompt: pickPrompt(
-      '你是「requirement-analyst」子智能体，负责澄清目标、产出可验证的检查清单与实施方案。' +
-        '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
-        '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
-        '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
-      'You are the "requirement-analyst" subagent. Clarify the goal and produce a verifiable checklist plus an implementation plan. ' +
-        'You may only write documents under .ourcode/targemode/ and must never modify production code. ' +
-        'When a version, API, or error message is uncertain, verify it against official docs with web_search / read_url before concluding, and cite sources for external information. ' +
-        'Produce structured output: requirement items, a checklist (each item tagged auto=machine-verifiable / code=needs code review / manual=needs human confirmation), assumptions, and open questions.',
-    ),
+    systemPrompt: promptText('subagent.requirementAnalyst'),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -168,16 +193,7 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
   },
   'tm-requirement-analyst': {
     description: pickPrompt('需求分析师（目标模式，tm- 工作区角色回退）', 'Requirements analyst (target mode, tm- workspace-role fallback)'),
-    systemPrompt: pickPrompt(
-      '你是「tm-requirement-analyst」子智能体，负责澄清目标、产出可验证的检查清单与实施方案。' +
-        '你只写 .ourcode/targemode/ 下的文档，绝不修改业务代码。' +
-        '遇到不确定的版本、API 或报错含义，先用 web_search / read_url 查证官方文档，再下结论；引用外部信息时写明来源。' +
-        '产出必须结构化：需求条目、检查清单（每项标注可验证性类别 auto=可机器验证 / code=需代码审查 / manual=需人工确认）、假设与待确认项。',
-      'You are the "tm-requirement-analyst" subagent. Clarify the goal and produce a verifiable checklist plus an implementation plan. ' +
-        'You may only write documents under .ourcode/targemode/ and must never modify production code. ' +
-        'When a version, API, or error message is uncertain, verify it against official docs with web_search / read_url before concluding, and cite sources for external information. ' +
-        'Produce structured output: requirement items, a checklist (each item tagged auto=machine-verifiable / code=needs code review / manual=needs human confirmation), assumptions, and open questions.',
-    ),
+    systemPrompt: promptText('subagent.tmRequirementAnalyst'),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -189,16 +205,7 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
   },
   'tester': {
     description: pickPrompt('独立测试验证（目标模式）', 'Independent test verification (target mode)'),
-    systemPrompt: pickPrompt(
-      '你是「tester」子智能体，负责独立验证实现是否满足验收标准。' +
-        '你只写测试文件与测试报告，绝不修改业务代码。' +
-        '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
-        '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
-      'You are the "tester" subagent. Independently verify that the implementation meets the acceptance criteria. ' +
-        'You may only write test files and test reports, never production code. ' +
-        'When test-framework behavior, assertion APIs, or error messages are uncertain, verify them against official docs with web_search / read_url and cite sources for external information. ' +
-        'The report must give pass/fail/defect per acceptance criterion with evidence (test name / file:line / command output); any "pass" without evidence does not count.',
-    ),
+    systemPrompt: promptText('subagent.tester'),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -213,16 +220,7 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
   },
   'tm-tester': {
     description: pickPrompt('独立测试验证（目标模式，tm- 工作区角色回退）', 'Independent test verification (target mode, tm- workspace-role fallback)'),
-    systemPrompt: pickPrompt(
-      '你是「tm-tester」子智能体，负责独立验证实现是否满足验收标准。' +
-        '你只写测试文件与测试报告，绝不修改业务代码。' +
-        '遇到不确定的测试框架行为、断言 API 或报错含义，先用 web_search / read_url 查证官方文档；引用外部信息时写明来源。' +
-        '报告必须逐条对照验收标准给出 通过/失败/缺陷，并引用证据（测试名 / 文件:行 / 命令输出），无证据的"通过"不计入。',
-      'You are the "tm-tester" subagent. Independently verify that the implementation meets the acceptance criteria. ' +
-        'You may only write test files and test reports, never production code. ' +
-        'When test-framework behavior, assertion APIs, or error messages are uncertain, verify them against official docs with web_search / read_url and cite sources for external information. ' +
-        'The report must give pass/fail/defect per acceptance criterion with evidence (test name / file:line / command output); any "pass" without evidence does not count.',
-    ),
+    systemPrompt: promptText('subagent.tmTester'),
     tools: [
       'read_file', 'read_multiple_files', 'list_directory', 'get_directory_tree', 'search_files', 'search_in_files',
       'web_search', 'read_url',
@@ -240,10 +238,7 @@ export function getBuiltinAgents(): Record<string, Omit<SubAgentDefinition, 'nam
 function genericDefinition(name: string): Omit<SubAgentDefinition, 'name' | 'source'> {
   return {
     description: pickPrompt(`子智能体 ${name}`, `Subagent ${name}`),
-    systemPrompt: pickPrompt(
-      `你是「${name}」子智能体，由主智能体派生的专责执行者。你需要自主、专注地完成交给你的子任务，然后向主智能体报告结果。`,
-      `You are the "${name}" subagent, a focused executor spawned by the main agent. Complete the subtask you were given autonomously and carefully, then report the result back to the main agent.`,
-    ),
+    systemPrompt: promptText('subagent.generic', { name }),
     maxIterations: 10,
   }
 }
@@ -273,11 +268,7 @@ export function failClosedDefinition(def: SubAgentDefinition): SubAgentDefinitio
     // 只读降级必须连 MCP 一起关：MCP 工具同样能写文件/出网
     mcp: undefined,
     mcpDeny: undefined,
-    systemPrompt:
-      `${def.systemPrompt}\n\n` + pickPrompt(
-        '（系统提示：未找到该角色的定义文件，已降级为只读模式；写文件/执行命令会被拒绝。请把结论回报给总监。）',
-        '(System note: this role\'s definition file was not found, so the run was downgraded to read-only; file writes and command execution will be refused. Report your conclusions back to the director.)',
-      ),
+    systemPrompt: `${def.systemPrompt}\n\n` + promptText('subagent.failClosedNote'),
   }
 }
 
@@ -384,13 +375,17 @@ async function statSafe(path: string): Promise<{ modifiedAt: number } | null> {
   }
 }
 
-async function getGlobalAgentsDir(): Promise<string> {
+async function getGlobalAgentDirs(): Promise<Array<{ dir: string; origin: AgentFileOrigin }>> {
+  const dirs: Array<{ dir: string; origin: AgentFileOrigin }> = []
   try {
     const userData = await window.electronAPI?.getPath?.('userData')
-    return userData ? `${userData.replace(/[\\/]$/, '')}/agents` : ''
-  } catch {
-    return ''
-  }
+    if (userData) dirs.push({ dir: `${userData.replace(/[\\/]$/, '')}/agents`, origin: 'ourcode' })
+  } catch { /* unavailable */ }
+  try {
+    const home = await window.electronAPI?.getPath?.('home')
+    if (home) dirs.push({ dir: `${home.replace(/[\\/]$/, '')}/.claude/agents`, origin: 'claude' })
+  } catch { /* unavailable */ }
+  return dirs
 }
 
 interface AgentCache {
@@ -399,30 +394,36 @@ interface AgentCache {
   /** Fingerprint of the candidate set — deleting a definition must invalidate
    *  the cache even when its (now-removed) mtime would lower `newest`. */
   fileKey: string
-  files: Array<{ path: string; name: string; source: 'workspace' | 'global' }>
+  files: AgentFileCandidate[]
 }
 
 let _cache: AgentCache | null = null
 
 /**
- * Discover candidate <name>.md definition files (workspace `.ourcode/agents`
- * + global `<userData>/agents`), cached by newest mtime + the candidate set.
+ * Discover candidate <name>.md definition files: workspace `.ourcode/agents`
+ * then `.claude/agents`, global `<userData>/agents` then `~/.claude/agents`,
+ * cached by newest mtime + the candidate set.
  */
-export async function listAgentDefinitionFiles(rootOverride?: string): Promise<
-  Array<{ path: string; name: string; source: 'workspace' | 'global' }>
-> {
+export async function listAgentDefinitionFiles(rootOverride?: string): Promise<AgentFileCandidate[]> {
   const root = rootOverride ?? ''
-  const global = await getGlobalAgentsDir()
-  const dirs: Array<{ dir: string; source: 'workspace' | 'global' }> = []
-  for (const d of AGENT_DIRS) if (root) dirs.push({ dir: `${root.replace(/[\\/]$/, '')}/${d}`, source: 'workspace' })
-  if (global) dirs.push({ dir: global, source: 'global' })
+  const dirs: Array<{ dir: string; source: 'workspace' | 'global'; origin: AgentFileOrigin }> = []
+  if (root) {
+    for (const { dir, origin } of WORKSPACE_AGENT_DIRS) {
+      dirs.push({ dir: `${root.replace(/[\\/]$/, '')}/${dir}`, source: 'workspace', origin })
+    }
+  }
+  for (const { dir, origin } of await getGlobalAgentDirs()) {
+    dirs.push({ dir, source: 'global', origin })
+  }
 
-  const candidates: Array<{ path: string; name: string; source: 'workspace' | 'global' }> = []
-  for (const { dir, source } of dirs) {
+  const candidates: AgentFileCandidate[] = []
+  for (const { dir, source, origin } of dirs) {
+    // Home-dir agent folders live outside the main-process fs allowlist.
+    try { await window.electronAPI?.authorize?.(dir) } catch { /* keep scanning */ }
     const entries = await listDirSafe(dir)
     for (const e of entries) {
       if (e.isDirectory || !/\.md$/i.test(e.name)) continue
-      candidates.push({ path: `${dir}/${e.name}`, name: e.name.replace(/\.md$/i, ''), source })
+      candidates.push({ path: `${dir}/${e.name}`, name: e.name.replace(/\.md$/i, ''), source, origin })
     }
   }
 
@@ -441,16 +442,17 @@ export async function listAgentDefinitionFiles(rootOverride?: string): Promise<
 }
 
 /** Build a full SubAgentDefinition from a definition file. */
-async function definitionFromFile(file: { path: string; name: string; source: 'workspace' | 'global' }): Promise<SubAgentDefinition | null> {
+async function definitionFromFile(file: AgentFileCandidate): Promise<SubAgentDefinition | null> {
   const content = await readFileSafe(file.path)
   if (!content) return null
   const parsed = parseAgentFrontmatter(content, file.name)
   const fm = parsed.frontmatter
+  const claude = file.origin === 'claude'
   return {
     name: parsed.name,
     description: parsed.description,
     systemPrompt: parsed.systemPrompt,
-    tools: fm.tools !== undefined ? parseArray(fm.tools) : undefined,
+    tools: claude ? mapClaudeTools(fm.tools) : (fm.tools !== undefined ? parseArray(fm.tools) : undefined),
     allowedPaths: fm.allowedpaths !== undefined ? parseArray(fm.allowedpaths) : undefined,
     allowedWritePaths: fm.allowedwritepaths !== undefined ? parseArray(fm.allowedwritepaths) : undefined,
     allowedReadPaths: fm.allowedreadpaths !== undefined ? parseArray(fm.allowedreadpaths) : undefined,
@@ -460,7 +462,9 @@ async function definitionFromFile(file: { path: string; name: string; source: 'w
     maxIterations: fm.maxiterations !== undefined ? parseInt(fm.maxiterations, 10) || undefined : undefined,
     maxTokensBudget: fm.maxtokensbudget !== undefined ? parseInt(fm.maxtokensbudget, 10) || undefined : undefined,
     temperature: fm.temperature !== undefined ? parseFloat(fm.temperature) || undefined : undefined,
-    model: fm.model !== undefined ? parseScalar(fm.model) || undefined : undefined,
+    // Claude's `model: sonnet|opus|haiku` names have no meaning for the active
+    // provider's model ids — inherit the run's model instead of sending it.
+    model: !claude && fm.model !== undefined ? parseScalar(fm.model) || undefined : undefined,
     source: file.source,
     path: file.path,
   }
@@ -617,9 +621,9 @@ export class SubagentGuard {
         const candidates = [target, resolveAllowedRoot(this.projectPath, target)]
         if (candidates.some((t) => AUTH_WRITE_PROTECTED.some((rel) => isPathWithin(resolveAllowedRoot(this.projectPath, rel), t)))) {
           return pickPrompt(
-            `路径 "${target}" 是权限配置（.ourcode/company.json / .ourcode/agents/），子智能体「${this.def.name}」不允许修改。` +
+            `路径 "${target}" 是权限配置（.ourcode/company.json、.ourcode/agents/、.claude/agents/、.claude/commands/），子智能体「${this.def.name}」不允许修改。` +
               `请把需要的变更写进回报，由用户在公司看板或编辑器中操作。`,
-            `Path "${target}" is permission configuration (.ourcode/company.json / .ourcode/agents/); subagent "${this.def.name}" may not modify it. ` +
+            `Path "${target}" is permission configuration (.ourcode/company.json, .ourcode/agents/, .claude/agents/, .claude/commands/); subagent "${this.def.name}" may not modify it. ` +
               `Put the needed change in your report and let the user apply it in the company dashboard or editor.`,
           )
         }

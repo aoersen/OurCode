@@ -13,6 +13,8 @@ import { T_GROUP, T_META, T_PAGE, T_PANEL } from './settings-ui'
 
 export type SettingsTabKey =
   | 'api'
+  | 'prompts'
+  | 'nolimits'
   | 'appearance'
   | 'editor'
   | 'shortcuts'

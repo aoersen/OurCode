@@ -16,6 +16,7 @@ import {
   formatHeaderLines,
   getClientSimulationPreset,
   parseHeaderLines,
+  resolveClientSimulationSystemPrompt,
 } from '@shared/clientSimulation'
 import { useEditorStore } from '@/stores/editorStore'
 import {
@@ -50,6 +51,9 @@ export default function ClientSimulationSection({ onOpenApiTab }: ClientSimulati
   const [headersDraft, setHeadersDraft] = useState(
     formatHeaderLines(preferences.clientSimulationHeaders),
   )
+  const [systemPromptDraft, setSystemPromptDraft] = useState(
+    resolveClientSimulationSystemPrompt(preferences),
+  )
 
   /**
    * Every change writes the complete simulation quartet, so an in-flight save
@@ -60,12 +64,14 @@ export default function ClientSimulationSection({ onOpenApiTab }: ClientSimulati
     preset?: string
     userAgent?: string
     headers?: Record<string, string>
+    systemPrompt?: string
   }) => {
     void savePreferences({
       clientSimulationEnabled: patch.enabled ?? enabled,
       clientSimulationPreset: patch.preset ?? presetId,
       clientSimulationUserAgent: (patch.userAgent ?? uaDraft).trim(),
       clientSimulationHeaders: patch.headers ?? parseHeaderLines(headersDraft),
+      clientSimulationSystemPrompt: (patch.systemPrompt ?? systemPromptDraft).trim(),
     })
   }
 
@@ -78,14 +84,25 @@ export default function ClientSimulationSection({ onOpenApiTab }: ClientSimulati
     if (!next) return
     setUaDraft(next.userAgent)
     setHeadersDraft(formatHeaderLines(next.headers))
-    persist({ preset: next.id, userAgent: next.userAgent, headers: { ...next.headers } })
+    setSystemPromptDraft(next.systemPrompt ?? '')
+    persist({
+      preset: next.id,
+      userAgent: next.userAgent,
+      headers: { ...next.headers },
+      systemPrompt: next.systemPrompt ?? '',
+    })
   }
 
   const restorePresetDefaults = () => {
     if (!preset) return
     setUaDraft(preset.userAgent)
     setHeadersDraft(formatHeaderLines(preset.headers))
-    persist({ userAgent: preset.userAgent, headers: { ...preset.headers } })
+    setSystemPromptDraft(preset.systemPrompt ?? '')
+    persist({
+      userAgent: preset.userAgent,
+      headers: { ...preset.headers },
+      systemPrompt: preset.systemPrompt ?? '',
+    })
   }
 
   // What the request path will actually attach (draft values, live preview).
@@ -100,7 +117,7 @@ export default function ClientSimulationSection({ onOpenApiTab }: ClientSimulati
     <>
       <SettingsSection
         title="客户端模拟"
-        description="部分中转站只放行白名单里的编程客户端（Codex、Claude Code、Cursor 等），否则返回 client_not_allowed。开启后给所有模型请求附加下面的客户端标识。"
+        description="部分中转站只放行白名单里的编程客户端（Codex、Claude Code、Cursor 等），否则返回 client_not_allowed。开启后给所有模型请求附加下面的客户端标识（UA / 请求头 / 系统提示词）。"
         actions={
           <SettingsBadge tone={enabled ? 'success' : 'neutral'}>
             {enabled ? '已启用' : '已关闭'}
@@ -167,17 +184,33 @@ export default function ClientSimulationSection({ onOpenApiTab }: ClientSimulati
           }
         />
         <SettingRow
+          label="系统提示词附加内容"
+          desc="部分中转站不看 UA，而是检查 system 提示词里是否包含客户端标识（如 Claude Code 的 “You are Claude Code…”）。开启模拟时把这段文字加到系统提示词最前面；留空表示不修改。"
+          stacked
+          right={
+            <SettingsTextarea
+              label="系统提示词附加内容"
+              value={systemPromptDraft}
+              onChange={(e) => setSystemPromptDraft(e.target.value)}
+              onBlur={() => persist({ systemPrompt: systemPromptDraft })}
+              placeholder="You are Claude Code, Anthropic's official CLI for Claude."
+              spellCheck={false}
+              className="min-h-[72px]"
+            />
+          }
+        />
+        <SettingRow
           label="恢复预设默认值"
-          desc={preset ? `把 User-Agent 与请求头重置为「${preset.label}」预设` : '当前是自定义配置，从上方选择预设后再恢复'}
+          desc={preset ? `把 User-Agent、请求头与系统提示词重置为「${preset.label}」预设` : '当前是自定义配置，从上方选择预设后再恢复'}
           right={
             <SettingsButton onClick={restorePresetDefaults} disabled={!preset}>
               恢复预设
             </SettingsButton>
           }
         />
-        {enabled && effectiveEntries.length === 0 ? (
+        {enabled && effectiveEntries.length === 0 && !systemPromptDraft.trim() ? (
           <p className="mt-1 rounded-lg border border-warning-30 bg-warning-5 px-2.5 py-1.5 text-[12px] leading-[18px] text-warning-text">
-            当前模拟为空：请填写 User-Agent 或至少一条请求头，否则请求不会带上任何标识。
+            当前模拟为空：请填写 User-Agent、至少一条请求头或系统提示词附加内容，否则请求不会带上任何标识。
           </p>
         ) : null}
       </SettingsSection>
@@ -202,8 +235,18 @@ export default function ClientSimulationSection({ onOpenApiTab }: ClientSimulati
           }
         />
         <SettingRow
+          label="当前生效的系统提示词附加"
+          desc={enabled ? '并入系统提示词最前面（内容已包含时不重复添加）' : '开启「启用客户端模拟」后生效'}
+          stacked
+          right={
+            <pre className="max-h-32 w-full overflow-auto whitespace-pre-wrap rounded-lg border border-nova-border bg-nova-input-bg px-2.5 py-2 font-mono text-[12px] leading-[18px] text-nova-text-secondary">
+              {systemPromptDraft.trim() || '（空）'}
+            </pre>
+          }
+        />
+        <SettingRow
           label="验证方式"
-          desc="保存后在「API 配置」里对目标配置点「测试连接」。若仍返回 client_not_allowed，说明该站校验的不只是 UA / 请求头（可能还校验系统提示词或 TLS 指纹），需要按站点规则调整。"
+          desc="保存后在「API 配置」里对目标配置点「测试连接」。若仍返回 client_not_allowed，说明该站校验的不是 UA / 请求头 / 系统提示词（可能是 TLS 指纹或账号侧策略），需要按站点规则调整。"
           right={
             <SettingsButton onClick={onOpenApiTab} disabled={!onOpenApiTab}>
               去测试连接

@@ -160,6 +160,18 @@ describe('fetchModels 的加载状态', () => {
     expect(useConfigStore.getState().isLoadingModels).toBe(false)
   })
 
+  it('显式刷新带 force 时绕过未过期缓存，真正重新请求接口', async () => {
+    useConfigStore.setState({ modelsCache: { A: { models: ['stale-model'], timestamp: Date.now() } } })
+
+    const inflight = useConfigStore.getState().fetchModels('A', { force: true })
+    expect(requests.length).toBe(1)
+
+    requests[0].resolve(['fresh-model'])
+    await inflight
+    expect(modelIds()).toEqual(['fresh-model'])
+    expect(useConfigStore.getState().modelsCache.A?.models).toEqual(['fresh-model'])
+  })
+
   it('切到别的提供商时先显示该组自己的缓存列表，并清掉上一组的错误', () => {
     useConfigStore.setState({
       activeConfigGroupId: 'A',

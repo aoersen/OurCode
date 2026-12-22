@@ -543,3 +543,62 @@ describe('SubagentGuard — MCP 授权 v1.2（看板分配 mcpGrant + 角色 mcp
     expect(def.mcpDeny).toEqual(['stitch'])
   })
 })
+
+describe('Claude Code agent definitions', () => {
+  const root = 'C:/claude-ws'
+  const file = `${root}/.claude/agents/claude-reviewer.md`
+
+  const mockApi = {
+    listDir: vi.fn(async (dir: string) => {
+      if (dir === `${root}/.ourcode/agents`) return []
+      if (dir === `${root}/.claude/agents`) return [{ name: 'claude-reviewer.md', isDirectory: false }]
+      return []
+    }),
+    readFile: vi.fn(async (path: string) => ({
+      content: path === file
+        ? [
+            '---',
+            'name: claude-reviewer',
+            'description: Claude Code reviewer',
+            'tools: Read, Grep, Bash, UnknownTool',
+            'model: sonnet',
+            '---',
+            'Review like Claude Code.',
+          ].join('\n')
+        : '',
+      encoding: 'utf-8',
+    })),
+    stat: vi.fn(async () => ({ size: 1, isFile: true, isDirectory: false, createdAt: 1, modifiedAt: 1000 })),
+    getPath: vi.fn(async (key: string) => (key === 'home' ? 'C:/home' : 'C:/userData')),
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('window', { electronAPI: mockApi })
+  })
+
+  it('maps Claude tool names and ignores the Claude model alias', async () => {
+    const def = await loadAgentDefinition('claude-reviewer', root)
+    expect(def.source).toBe('workspace')
+    expect(def.tools).toEqual(['read_file', 'search_in_files', 'run_command'])
+    // `model: sonnet` is not a valid id for the active provider — inherit instead
+    expect(def.model).toBeUndefined()
+    expect(def.systemPrompt).toContain('Review like Claude Code')
+  })
+
+  it('prefers .ourcode/agents when both directories define the same name', async () => {
+    mockApi.listDir.mockImplementation(async (dir: string) => {
+      if (dir === `${root}/.ourcode/agents`) return [{ name: 'claude-reviewer.md', isDirectory: false }]
+      if (dir === `${root}/.claude/agents`) return [{ name: 'claude-reviewer.md', isDirectory: false }]
+      return []
+    })
+    mockApi.readFile.mockImplementation(async (path: string) => ({
+      content: path === `${root}/.ourcode/agents/claude-reviewer.md`
+        ? '---\nname: ours\ntools: [read_file]\n---\nours'
+        : '---\nname: claude\ntools: Read\n---\nclaude',
+      encoding: 'utf-8',
+    }))
+    const def = await loadAgentDefinition('claude-reviewer', root)
+    expect(def.name).toBe('ours')
+    expect(def.path).toBe(`${root}/.ourcode/agents/claude-reviewer.md`)
+  })
+})

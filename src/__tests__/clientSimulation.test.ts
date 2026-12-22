@@ -8,17 +8,37 @@ import {
   getClientSimulationPreset,
   mergeClientSimulationHeaders,
   parseHeaderLines,
+  resolveClientSimulationSystemPrompt,
 } from '@shared/clientSimulation'
 import {
   applyClientSimulationHeaders,
+  applyClientSimulationSystemPrompt,
   configureClientSimulation,
+  prependSystemPromptSnippet,
 } from '@/services/llm/clientSimulation'
 import { llmFetch } from '@/services/llm/http'
+import { sendLLMRequest } from '@/services/llm/LLMClient'
+import type { ApiConfigGroup, LLMMessage, LLMRequest } from '@shared/types'
+
+// Capture what the adapter receives so the sendLLMRequest wiring is asserted
+// end-to-end (the pure helper tests alone would not catch a missing call site).
+const adapterCalls = vi.hoisted(() => ({ requests: [] as LLMRequest[] }))
+
+vi.mock('@/services/llm/adapters/OpenAIAdapter', () => ({
+  OpenAIAdapter: class {
+    async *sendRequest(req: LLMRequest) {
+      adapterCalls.requests.push(req)
+      yield { content: '', done: true }
+    }
+    async fetchModels() { return [] }
+  },
+}))
 
 const CLAUDE_UA = 'claude-cli/2.1.75 (external, cli)'
+const CLAUDE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 
 afterEach(() => {
-  configureClientSimulation(() => ({ enabled: false, userAgent: '', headers: {} }))
+  configureClientSimulation(() => ({ enabled: false, userAgent: '', headers: {}, systemPrompt: '' }))
 })
 
 describe('client simulation presets', () => {
@@ -37,11 +57,12 @@ describe('client simulation presets', () => {
     ]))
   })
 
-  it('gives the Claude Code preset its identity headers', () => {
+  it('gives the Claude Code preset its identity headers and system prompt', () => {
     const preset = getClientSimulationPreset('claude-code')
     expect(preset?.userAgent).toBe(CLAUDE_UA)
     expect(preset?.headers['x-app']).toBe('cli')
     expect(preset?.headers['anthropic-beta']).toContain('claude-code-20250219')
+    expect(preset?.systemPrompt).toContain('You are Claude Code')
   })
 })
 
@@ -203,6 +224,146 @@ describe('applyClientSimulationHeaders', () => {
     })
     const base = { 'X-Trace': 'keep' }
     expect(applyClientSimulationHeaders(base)).toBe(base)
+  })
+})
+
+describe('resolveClientSimulationSystemPrompt', () => {
+  it('falls back to the selected preset when the field is missing (pre-upgrade prefs)', () => {
+    expect(resolveClientSimulationSystemPrompt({ clientSimulationPreset: 'claude-code' }))
+      .toBe(CLAUDE_SYSTEM)
+  })
+
+  it('falls back to the default preset when no preset is stored either', () => {
+    expect(resolveClientSimulationSystemPrompt({})).toBe(CLAUDE_SYSTEM)
+  })
+
+  it('lets an explicit value win, including a deliberate empty string', () => {
+    expect(resolveClientSimulationSystemPrompt({
+      clientSimulationPreset: 'claude-code',
+      clientSimulationSystemPrompt: '',
+    })).toBe('')
+    expect(resolveClientSimulationSystemPrompt({
+      clientSimulationPreset: 'claude-code',
+      clientSimulationSystemPrompt: 'custom identity',
+    })).toBe('custom identity')
+  })
+
+  it('has no snippet for the custom preset without an explicit value', () => {
+    expect(resolveClientSimulationSystemPrompt({ clientSimulationPreset: 'custom' })).toBe('')
+  })
+})
+
+describe('prependSystemPromptSnippet', () => {
+  const userMessage: LLMMessage = { role: 'user', content: 'hi' }
+
+  it('prepends the snippet to the first system message', () => {
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a helpful AI coding assistant.' },
+      userMessage,
+    ]
+    expect(prependSystemPromptSnippet(messages, CLAUDE_SYSTEM)).toEqual([
+      { role: 'system', content: `${CLAUDE_SYSTEM}\n\nYou are a helpful AI coding assistant.` },
+      userMessage,
+    ])
+  })
+
+  it('inserts a system message when the request has none', () => {
+    expect(prependSystemPromptSnippet([userMessage], CLAUDE_SYSTEM)).toEqual([
+      { role: 'system', content: CLAUDE_SYSTEM },
+      userMessage,
+    ])
+  })
+
+  it('adds nothing when the snippet is already present', () => {
+    const messages: LLMMessage[] = [
+      { role: 'system', content: `Prefix\n\n${CLAUDE_SYSTEM}\n\nYou are a helpful assistant.` },
+      userMessage,
+    ]
+    expect(prependSystemPromptSnippet(messages, CLAUDE_SYSTEM)).toBe(messages)
+  })
+
+  it('is a no-op for an empty snippet', () => {
+    const messages: LLMMessage[] = [userMessage]
+    expect(prependSystemPromptSnippet(messages, '   ')).toBe(messages)
+  })
+})
+
+describe('applyClientSimulationSystemPrompt', () => {
+  const request: LLMRequest = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'system', content: 'You are a helpful AI coding assistant.' },
+      { role: 'user', content: 'hi' },
+    ],
+    temperature: 0,
+    maxTokens: 128,
+    stream: true,
+  }
+
+  it('is a no-op while the switch is off', () => {
+    expect(applyClientSimulationSystemPrompt(request)).toBe(request)
+  })
+
+  it('prepends the configured system prompt when enabled', () => {
+    configureClientSimulation(() => ({
+      enabled: true,
+      userAgent: '',
+      headers: {},
+      systemPrompt: CLAUDE_SYSTEM,
+    }))
+    const next = applyClientSimulationSystemPrompt(request)
+    expect(next).not.toBe(request)
+    expect(next.messages[0]).toEqual({
+      role: 'system',
+      content: `${CLAUDE_SYSTEM}\n\nYou are a helpful AI coding assistant.`,
+    })
+    // The caller's request object must stay untouched (retries / cache reuse).
+    expect(request.messages[0].content).toBe('You are a helpful AI coding assistant.')
+  })
+})
+
+describe('sendLLMRequest system prompt wiring', () => {
+  const config: ApiConfigGroup = {
+    id: 'g1',
+    name: 'Relay',
+    baseUrl: 'https://relay.example/v1',
+    apiKey: 'sk-test',
+    systemPrompt: '',
+    defaultModel: '',
+    provider: 'openai',
+    customHeaders: {},
+    createdAt: 0,
+    updatedAt: 0,
+  }
+
+  it('hands the adapter a request whose system prompt carries the simulated identity', async () => {
+    configureClientSimulation(() => ({
+      enabled: true,
+      userAgent: '',
+      headers: {},
+      systemPrompt: CLAUDE_SYSTEM,
+    }))
+    adapterCalls.requests.length = 0
+    const request: LLMRequest = {
+      model: 'gpt-4o',
+      messages: [
+        { role: 'system', content: 'You are a helpful assistant.' },
+        { role: 'user', content: 'hi' },
+      ],
+      temperature: 0,
+      maxTokens: 128,
+      stream: true,
+    }
+
+    for await (const _chunk of sendLLMRequest(request, config)) { /* drain */ }
+
+    expect(adapterCalls.requests).toHaveLength(1)
+    expect(adapterCalls.requests[0].messages[0]).toEqual({
+      role: 'system',
+      content: `${CLAUDE_SYSTEM}\n\nYou are a helpful assistant.`,
+    })
+    // The caller's request object is not mutated.
+    expect(request.messages[0].content).toBe('You are a helpful assistant.')
   })
 })
 

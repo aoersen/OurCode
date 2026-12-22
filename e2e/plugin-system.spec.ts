@@ -30,11 +30,6 @@ test.describe('Plugin System', () => {
     const { app } = await launchApp()
     const window = await mainWindow(app)
 
-    // Install flow asks for permission via window.confirm
-    await window.evaluate(() => {
-      window.confirm = () => true
-    })
-
     // Plugin management moved into Settings: 设置 (gear) → 功能 tab → 插件（扩展）
     await window.locator('button[title="设置"]').first().click()
     await window.locator('button', { hasText: '功能' }).first().click()
@@ -64,8 +59,10 @@ test.describe('Plugin System', () => {
       `api.editor.getActiveFile().then(() => { api.ui.registerPanel('p', 'P', () => '<b>hi</b>'); });`,
     )
 
-    // Install (the submit button is the second "安装扩展" button)
+    // Install (the submit button is the second "安装扩展" button); the install
+    // flow asks for permissions via the in-app confirm dialog.
     await pluginSection.locator('button', { hasText: '安装扩展' }).last().click()
+    await window.getByTestId('confirm-dialog-confirm').click({ timeout: 5000 })
     await expect(window.locator('text=E2E Test Plugin').first()).toBeVisible({ timeout: 5000 })
 
     // Enable it → the sandbox must send 'ready' back over the MessageChannel.

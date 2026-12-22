@@ -21,6 +21,7 @@
  */
 import { StreamingMarkdownFilter } from '@tencent-weixin/openclaw-weixin/dist/src/messaging/markdown-filter.js'
 
+import { promptText } from '@/services/prompts'
 import { clawChannelMeta } from '@shared/claw'
 import { useChatStore } from '@/stores/chatStore'
 import type { ChatState } from '@/stores/chatStore'
@@ -519,21 +520,16 @@ async function doReset(channel: ClawChannelId, contactId: string): Promise<void>
 }
 
 /** 回复风格：压缩总字数（结论先行、精炼、不客套），不截断内容。 */
-const CLAW_STYLE_BLOCK = `
-
-## 回复风格（IM 用户，手机阅读）
-- 结论与要点先行，直接回答，不赘述推导过程
-- 普通问题尽量控制在 300 字以内；复杂任务用短要点列表
-- 不客套开场（如「好的，我来…」）、不重复用户原话
-- 日志、中间步骤、不相关细节一律省略
-- 不要使用 Markdown 表格（手机端难读），用短行或项目符号`
+function clawStyleBlock(): string {
+  return '\n\n' + promptText('system.clawStyle')
+}
 
 /** 记忆注入系统提示（任务开始前由 startTurn 传入 runAgentLoop）。 */
 function buildMemoryBlock(): string {
   const items = agentState()?.memory ?? []
   if (items.length === 0) return ''
   const lines = items.map((m) => `- ${m.text}`).join('\n')
-  return `\n\n## 长期记忆（来自 Claw /memory 命令，属于 Claw Agent 的状态）\n${lines}\n`
+  return '\n\n' + promptText('system.clawMemory', { items: lines }) + '\n'
 }
 
 // ── 决策应答 ──────────────────────────────────────────────────────────────
@@ -667,7 +663,7 @@ function startTurn(channel: ClawChannelId, sessionId: string, contactId: string,
   const workspacePath = st ? st.currentWorkspace || st.sandboxPath : ''
   beginRun(sessionId)
   // 记忆 + 回复风格一起注入（压缩总字数靠风格约束，不靠截断）。
-  const extraSystemText = (buildMemoryBlock() + CLAW_STYLE_BLOCK).trim() || undefined
+  const extraSystemText = (buildMemoryBlock() + clawStyleBlock()).trim() || undefined
   void cs.sendMessage(sessionId, text, [], [], {
     workspacePath: workspacePath || undefined,
     extraSystemText,

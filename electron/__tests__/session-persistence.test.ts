@@ -409,6 +409,19 @@ describe.skipIf(!sqliteUsable)('SQLiteStore session persistence', () => {
       expect(loaded.messages[0].attachments).toBeUndefined()
     })
 
+    it('round-trips raw thinking blocks (signature) on assistant messages', () => {
+      const thinkingBlocks = [
+        { type: 'thinking' as const, thinking: 'plan', signature: 'sig-123' },
+        { type: 'redacted_thinking' as const, data: 'opaque' },
+      ]
+      store.saveSession(makeSession({ messages: [{
+        id: 'm1', role: 'assistant', content: '', thinking: 'plan', thinkingBlocks,
+        sortOrder: 0, contextFiles: [], tokenCount: 0, createdAt: 1000,
+      } as any] }))
+      const loaded = store.getSessions().find((s) => s.id === 'sess-1')!
+      expect(loaded.messages[0].thinkingBlocks).toEqual(thinkingBlocks)
+    })
+
     it('migrates an old chat_messages table by adding the attachments column', () => {
       // A pre-vision database has no `attachments` column; the UPSERT above
       // names it, so opening such a DB must ALTER it in before the first save.

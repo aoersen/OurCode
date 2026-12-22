@@ -28,6 +28,9 @@ export interface ClientSimulationPreset {
   userAgent: string
   /** 附加请求头；与 User-Agent 一起注入每个模型请求 */
   headers: Record<string, string>
+  /** 加到系统提示词开头的客户端标识；空串表示不修改。
+   *  部分中转站不看 UA，而是检查 system 里是否出现特定客户端的身份声明。 */
+  systemPrompt?: string
 }
 
 /** 中转站报错里点名的编程客户端，按报错示例的顺序排列。 */
@@ -35,12 +38,13 @@ export const CLIENT_SIMULATION_PRESETS: ClientSimulationPreset[] = [
   {
     id: 'claude-code',
     label: 'Claude Code',
-    hint: 'Claude Code CLI：claude-cli UA + x-app: cli + Claude Code 的 anthropic-beta',
+    hint: 'Claude Code CLI：claude-cli UA + x-app: cli + system 里的 Claude Code 身份声明',
     userAgent: 'claude-cli/2.1.75 (external, cli)',
     headers: {
       'x-app': 'cli',
       'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
     },
+    systemPrompt: "You are Claude Code, Anthropic's official CLI for Claude.",
   },
   {
     id: 'codex',
@@ -166,6 +170,23 @@ export const CUSTOM_CLIENT_SIMULATION_PRESET = 'custom'
 export function getClientSimulationPreset(id: string | undefined): ClientSimulationPreset | undefined {
   if (!id) return undefined
   return CLIENT_SIMULATION_PRESETS.find((preset) => preset.id === id)
+}
+
+/**
+ * 当前生效的系统提示词附加内容。显式值（包括用户手动清空后的空串）优先；
+ * 字段缺失（升级前保存的偏好）时回退到所选预设，避免老用户升级后静默失效。
+ */
+export function resolveClientSimulationSystemPrompt(prefs: {
+  clientSimulationPreset?: string
+  clientSimulationSystemPrompt?: string
+}): string {
+  if (prefs.clientSimulationSystemPrompt !== undefined) {
+    return prefs.clientSimulationSystemPrompt
+  }
+  const preset = getClientSimulationPreset(
+    prefs.clientSimulationPreset || DEFAULT_CLIENT_SIMULATION_PRESET,
+  )
+  return preset?.systemPrompt ?? ''
 }
 
 /**

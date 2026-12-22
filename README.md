@@ -30,8 +30,8 @@ A desktop AI code editor built with Electron: multiple LLM providers, agentic to
 - Four agent modes: `confirm_before_change`, `auto_edit`, `plan`, `full_access`.
 - Plan mode with task lists and mid-task clarifying questions.
 - Built-in subagents `code-reviewer`, `test-generator`, and `researcher`, customizable via `.ourcode/agents/*.md`, running with decreasing permissions, iteration/token budgets, and checkpoint rollback.
-- Skills via Claude-Code-style `SKILL.md` discovery, loaded on demand as read-only tools.
-- Project rules from `AGENTS.md`, `.ourcoderules`, `rules.json`, `RULES.md`, `.cursorrules`, and `.windsurfrules` are loaded into the prompt automatically.
+- Claude Code compatibility: `SKILL.md` skills, `.claude/commands/*.md` slash commands, `.claude/agents/*.md` subagents (tool names mapped), `.mcp.json` MCP config, and `CLAUDE.md` project rules.
+- Project rules from `AGENTS.md` / `CLAUDE.md`, `.ourcoderules`, `rules.json`, `RULES.md`, `.cursorrules`, and `.windsurfrules` are loaded into the prompt automatically.
 - Loop protection: a verbatim repeated tool call gets a warning, then the run stops with an explanation; calls truncated by `max_tokens` are refused.
 - MCP servers over stdio or HTTP (streamable), with automatic reconnection.
 - Native git tools (`git_status` / `git_diff` / `git_log` / `git_branch` / `git_add` / `git_commit` / `git_push`) with no MCP setup; commit and push require confirmation.

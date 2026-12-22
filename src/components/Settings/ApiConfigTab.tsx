@@ -24,6 +24,7 @@ import {
 } from '@/stores/configStore'
 import type { ApiConfigGroup, CustomModel, ModelInfo } from '@/types'
 import { askText } from '@/components/Common/PromptDialog'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 import ModelConfigDialog from './ModelConfigDialog'
 import ProviderPickerDialog, { type ProviderPick } from './ProviderPickerDialog'
 import {
@@ -89,6 +90,7 @@ function editableSnapshot(group: Partial<ApiConfigGroup>): string {
     name: group.name ?? '',
     baseUrl: group.baseUrl ?? '',
     apiKey: group.apiKey ?? '',
+    systemPrompt: group.systemPrompt ?? '',
     defaultModel: group.defaultModel ?? '',
     provider: group.provider ?? '',
     apiFormat: group.apiFormat ?? 'auto',
@@ -117,7 +119,7 @@ function hostLabel(url: string | undefined): string {
  */
 export default function ApiConfigTab() {
   const {
-    configGroups, activeConfigGroupId, models,
+    configGroups, activeConfigGroupId, models, configLoadError,
     loadConfigGroups, createConfigGroup, updateConfigGroup, setConfigGroupEnabled,
     deleteConfigGroup, setActiveConfigGroup, fetchModelsForGroup, testConnectionGroup,
     upsertCustomModel, removeCustomModel, customModels,
@@ -390,8 +392,13 @@ export default function ApiConfigTab() {
       setBaseline(editableSnapshot(saved))
     } else if (editingGroup.id) {
       await updateConfigGroup(editingGroup.id, draft)
-      setEditingGroup({ ...draft })
-      setBaseline(editableSnapshot(draft))
+      // 以 store 里实际落库的值为准：解不开的旧密钥只改了名字时，服务端会保留
+      // 原密文并继续标记 keyUnreadable；填了新密钥则标记消失。直接用 draft 会把
+      // 界面状态和服务端不一致。
+      const persisted = useConfigStore.getState().configGroups.find((g) => g.id === editingGroup.id)
+      const next = persisted ? { ...persisted } : { ...draft }
+      setEditingGroup(next)
+      setBaseline(editableSnapshot(next))
     }
 
     // Unused conversations were seeded from the previous default; editing the
@@ -441,7 +448,7 @@ export default function ApiConfigTab() {
 
   const handleDeleteGroup = async () => {
     if (!editingGroup?.id || isCreating) return
-    if (!confirm('确定要删除此配置吗？')) return
+    if (!(await askConfirm({ message: '确定要删除此配置吗？', variant: 'danger' }))) return
     await deleteConfigGroup(editingGroup.id)
     const next = configGroups.find((g) => g.id !== editingGroup.id)
     if (next) openSavedGroup(next)
@@ -555,7 +562,25 @@ export default function ApiConfigTab() {
   }
 
   return (
-    <div className="grid grid-cols-[248px_minmax(0,1fr)] items-start gap-4">
+    <div className="flex flex-col gap-3">
+      {configLoadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-error-20 bg-error-10 px-3 py-2 text-[12px] leading-[18px] text-error"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <p className="font-medium">读取本地 API 配置失败，下面显示的可能不是最新数据。</p>
+            <SettingsButton onClick={() => void loadConfigGroups()}>重试</SettingsButton>
+          </div>
+          <p className="mt-1 break-all opacity-80">{configLoadError}</p>
+          <p className="mt-1 text-nova-text-muted">
+            配置仍保存在本机数据库（userData/data/ourcode.db），通常不是被删除了。请先关闭其他应用实例后重试；
+            若持续失败，检查该文件是否被杀毒软件锁定或损坏。
+          </p>
+        </div>
+      )}
+
+      <div className="grid grid-cols-[248px_minmax(0,1fr)] items-start gap-4">
       {/* ── 已保存配置 ── */}
       <aside className="sticky top-0 flex flex-col gap-3">
         <div className="flex items-start justify-between gap-2">
@@ -760,6 +785,12 @@ export default function ApiConfigTab() {
                   </div>
                 }
               />
+              {editingGroup.keyUnreadable && (
+                <p className="mt-2 rounded-lg border border-warning-30 bg-warning-5 px-2.5 py-1.5 text-[12px] leading-[18px] text-warning">
+                  已保存的 API 密钥无法在当前电脑解密（常见于从另一台电脑复制数据、或重装系统后）。
+                  配置本身仍可用，请重新填写密钥并保存；未填新密钥直接保存不会覆盖原密文。
+                </p>
+              )}
               <SettingRow
                 label="请求格式"
                 desc={`跟随提供商的默认格式${formatOverrideWarning ? '；当前已手动覆盖' : ''}`}
@@ -945,6 +976,39 @@ export default function ApiConfigTab() {
               )}
             </SettingsSection>
 
+            {/* 系统提示词（可选）：留空时使用「自定义提示词」里的基础系统提示词 */}
+            <SettingsSection
+              title="系统提示词（可选）"
+              description="只对当前接入点生效，支持 {{language}}、{{framework}}、{{projectName}}、{{currentFile}}、{{gitBranch}}、{{date}} 变量；留空则使用「自定义提示词」里的基础系统提示词。"
+            >
+              <SettingRow
+                label="接入点系统提示词"
+                desc="原样拼在系统提示词最前面；修改后记得点右上角「保存」"
+                stacked
+                right={
+                  <SettingsTextarea
+                    label="接入点系统提示词"
+                    value={editingGroup.systemPrompt ?? ''}
+                    onChange={(e) => setEditingGroup({ ...editingGroup, systemPrompt: e.target.value })}
+                    placeholder="留空使用全局基础系统提示词；也可以在这里写这个接入点专属的人设或规则…"
+                    rows={4}
+                    spellCheck={false}
+                  />
+                }
+              />
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <span className={T_META}>{(editingGroup.systemPrompt ?? '').length} 字符</span>
+                {(editingGroup.systemPrompt ?? '').length > 0 && (
+                  <SettingsButton
+                    variant="ghost"
+                    onClick={() => setEditingGroup({ ...editingGroup, systemPrompt: '' })}
+                  >
+                    清空
+                  </SettingsButton>
+                )}
+              </div>
+            </SettingsSection>
+
             {/* 高级（默认收起） */}
             <section className="rounded-xl border border-nova-border bg-nova-card">
               <button
@@ -1056,6 +1120,7 @@ export default function ApiConfigTab() {
           onClose={() => setModelEditor(null)}
         />
       )}
+      </div>
     </div>
   )
 }
@@ -1088,6 +1153,7 @@ function ConfigRailItem({
             <span className="truncate text-[13px] leading-[18px] font-medium text-nova-text-primary">{group.name}</span>
             {active && <SettingsBadge tone="accent">使用中</SettingsBadge>}
             {!enabled && <SettingsBadge>停用</SettingsBadge>}
+            {group.keyUnreadable && <SettingsBadge tone="danger">密钥失效</SettingsBadge>}
           </span>
           <span className="truncate font-mono text-[11px] leading-4 text-nova-text-muted">{hostLabel(group.baseUrl)}</span>
         </span>

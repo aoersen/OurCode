@@ -75,6 +75,28 @@ describe('contextEngine - cross-tool rules files', () => {
     expect(text).toContain('<workspace_knowledge>')
   })
 
+  it('picks up CLAUDE.md when the repo only carries Claude Code rules', async () => {
+    stubWorkspace({ 'E:/claude-repo/CLAUDE.md': 'Claude 规则：先读 CLAUDE.md' })
+    const text = await loadWorkspaceKnowledge('E:/claude-repo')
+    expect(text).toContain('Claude 规则：先读 CLAUDE.md')
+  })
+
+  it('prefers AGENTS.md over CLAUDE.md when both exist (no duplicate rules)', async () => {
+    stubWorkspace({
+      'E:/both-repo/AGENTS.md': 'AGENTS 规则',
+      'E:/both-repo/CLAUDE.md': 'CLAUDE 规则',
+    })
+    const text = await loadWorkspaceKnowledge('E:/both-repo')
+    expect(text).toContain('AGENTS 规则')
+    expect(text).not.toContain('CLAUDE 规则')
+  })
+
+  it('loads a directory-level CLAUDE.md when there is no AGENTS.md', async () => {
+    stubWorkspace({ 'E:/repo-claude/packages/api/CLAUDE.md': 'api 包 Claude 规则' })
+    const block = await buildActiveFileRulesBlock('E:/repo-claude', 'E:/repo-claude/packages/api/index.ts')
+    expect(block).toContain('api 包 Claude 规则')
+  })
+
   it('picks up Cursor and Windsurf rule files unchanged', async () => {
     stubWorkspace({ 'E:/repo6/.cursorrules': 'cursor 规则', 'E:/repo6/.windsurfrules': 'windsurf 规则' })
     const text = await loadWorkspaceKnowledge('E:/repo6')

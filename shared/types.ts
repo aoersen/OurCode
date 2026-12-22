@@ -25,6 +25,12 @@ export interface ApiConfigGroup {
   enabled?: boolean
   color?: string // Color label for the config group
   sortOrder?: number // smaller = higher priority
+  /**
+   * 已保存的密钥在**当前电脑**解不开（典型场景：把 userData 从另一台电脑拷来、
+   * 重装系统后 MachineGuid 变了）。组的其余字段仍可用，界面上提示重新填写密钥。
+   * 由 getConfigGroups 在读取时派生，不落库。
+   */
+  keyUnreadable?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -386,7 +392,7 @@ export interface UserQuestion {
 export interface ChatError {
   /** HTTP status code when the upstream service returned one */
   code?: number
-  type: 'auth' | 'quota' | 'timeout' | 'network' | 'rate_limit' | 'server' | 'bad_request' | 'unknown'
+  type: 'auth' | 'quota' | 'timeout' | 'network' | 'rate_limit' | 'server' | 'bad_request' | 'turn_limit' | 'unknown'
   /** Localized, user-friendly message shown in the error card */
   message: string
   /** Raw upstream detail (e.g. the JSON error body) — shown in a collapsible area */
@@ -404,6 +410,24 @@ export interface MessageAttachment {
   dataBase64: string
 }
 
+/**
+ * A raw provider thinking block kept for verbatim replay.
+ *
+ * Anthropic requires every thinking block of a tool-use turn to be returned
+ * complete and unmodified (the signature authenticates the block); dropping it
+ * makes the next request fail with HTTP 400. `redacted_thinking` blocks carry
+ * an opaque `data` payload instead of readable text and must be replayed too.
+ */
+export interface ThinkingBlock {
+  type: 'thinking' | 'redacted_thinking'
+  /** type='thinking': the model's reasoning text. */
+  thinking?: string
+  /** type='thinking': opaque signature that must be returned unmodified. */
+  signature?: string
+  /** type='redacted_thinking': encrypted payload. */
+  data?: string
+}
+
 export interface ChatMessage {
   id: string
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -413,6 +437,8 @@ export interface ChatMessage {
   tokenCount: number
   attachments?: MessageAttachment[]
   thinking?: string
+  /** Raw thinking blocks (with signatures) for verbatim provider replay. */
+  thinkingBlocks?: ThinkingBlock[]
   editedAt?: number
   createdAt: number
   toolCalls?: Array<{ id: string; name: string; arguments: Record<string, any>; startedAt?: number }>
@@ -501,6 +527,15 @@ export interface BackupEntry {
 }
 
 // User Preferences
+/** 单条提示词的中/英文覆盖文本；缺省或空串表示使用内置默认。 */
+export interface CustomPromptOverride {
+  zh?: string
+  en?: string
+}
+
+/** 自定义提示词覆盖表：key = promptCatalog 的提示词 id。 */
+export type CustomPromptOverrides = Record<string, CustomPromptOverride>
+
 export interface UserPreferences {
   theme: 'light' | 'dark' | 'system'
   fontSize: number
@@ -539,6 +574,10 @@ export interface UserPreferences {
   clientSimulationUserAgent?: string
   /** 模拟附加请求头（Header: Value），与 User-Agent 一起注入。鉴权/传输头不可覆盖。 */
   clientSimulationHeaders?: Record<string, string>
+  /** 模拟附加的系统提示词内容：部分中转站还会检查 system 里是否包含
+   *  特定客户端标识（如 Claude Code 的 “You are Claude Code…”）。开启模拟时
+   *  加到系统提示词最前面；空串表示不修改。 */
+  clientSimulationSystemPrompt?: string
   /** Extend Anthropic prompt-cache breakpoints to a 1-hour TTL (cache_control
    *  { type: 'ephemeral', ttl: '1h' }) instead of the default 5 minutes — long
    *  agent runs keep their prefix cached across slow tool rounds. Only models
@@ -634,6 +673,10 @@ export interface UserPreferences {
   /** 内网地址白名单：域名（精确 / `*.example.com` 通配 / `.example.com` 后缀）、
    *  IP 字面量、CIDR 网段。命中后不再受拦截与 DNS 校验约束。 */
   webFetchAllowedHosts?: string[]
+  /** 自定义提示词覆盖（设置 → 自定义提示词）。key 为 promptCatalog 的 id，
+   *  值按提示词语言分别保存中文/英文覆盖文本；空/缺省回退内置默认。
+   *  工具定义与参数 schema 不在可覆盖范围内。 */
+  customPrompts?: CustomPromptOverrides
 }
 
 // Model Info
@@ -658,6 +701,8 @@ export interface LLMMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
   thinking?: string
+  /** Raw thinking blocks (with signatures) to replay on an assistant turn. */
+  thinkingBlocks?: ThinkingBlock[]
   toolCalls?: LLMToolCall[]
   toolCallId?: string
   /** Images sent alongside `content` on this turn (user role only). Each
@@ -720,6 +765,9 @@ export interface LLMRequest {
 export interface LLMStreamChunk {
   content: string
   thinking?: string
+  /** Raw thinking blocks (signature + redacted payloads) for verbatim replay.
+   *  Emitted on the terminal chunk once the provider finished the message. */
+  thinkingBlocks?: ThinkingBlock[]
   done: boolean
   toolCalls?: LLMToolCall[]
   /** Provider finish/stop reason on the terminal chunk ('stop', 'length',

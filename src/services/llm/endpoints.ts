@@ -147,8 +147,14 @@ export function buildModelsUrl(baseUrl: string, format: EndpointFormat): string 
     case 'azure': // GET /openai/deployments?api-version=...
       return `${stripTrailingPath(base, '/openai')}/openai/deployments?api-version=${AZURE_API_VERSION}`
 
-    case 'anthropic':
-      return null
+    case 'anthropic': // GET /v1/models (official) or /anthropic/v1/models (gateway)
+      if (endsWithPath(base, '/messages')) return `${base.slice(0, -'/messages'.length)}/models`
+      if (endsWithPath(base, '/models')) return base
+      if (endsWithPath(base, '/anthropic/v1')) return `${base}/models`
+      if (endsWithPath(base, '/v1')) return `${base}/models`
+      return hostOf(base) === 'api.anthropic.com'
+        ? `${base}/v1/models`
+        : `${base}/anthropic/v1/models`
   }
 }
 
@@ -195,8 +201,8 @@ export const PROVIDER_REGISTRY: ProviderMeta[] = [
   {
     value: 'anthropic', label: 'Anthropic', icon: 'A', color: '#d47757',
     nativeFormat: 'anthropic', defaultBaseUrl: 'https://api.anthropic.com',
-    supportsModelsApi: false,
-    defaultModels: ['claude-sonnet-4-20250514', 'claude-3-5-sonnet-20241022', 'claude-3-5-haiku-20241022'],
+    supportsModelsApi: true,
+    defaultModels: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5'],
     description: 'Claude 官方 API（Messages 格式）',
   },
   {

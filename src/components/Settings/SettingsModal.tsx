@@ -9,8 +9,10 @@ import { useUpdateStore } from '@/stores/updateStore'
 import { UserPreferences } from '@/types'
 import { resolveWebToolsConfig } from '@/services/web/config'
 import { askText } from '@/components/Common/PromptDialog'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 import { resolveLocale, getSystemLocale, type LanguagePreference } from '@/i18n'
 import ApiConfigTab from './ApiConfigTab'
+import CustomPromptsSettings from './CustomPromptsSettings'
 import ClawChannelTab from './ClawChannelTab'
 import AgentTasksPanel from '../Sidebar/AgentTasksPanel'
 import UsagePanel from '../Sidebar/UsagePanel'
@@ -73,6 +75,18 @@ const NAV_GROUPS: SettingsNavGroup[] = [
   {
     title: '工作区',
     items: [
+      {
+        key: 'prompts',
+        label: '自定义提示词',
+        hint: '编辑内置提示词（工具定义与参数说明除外）',
+        icon: <svg {...ICON}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><path d="M8 13h8M8 17h8M8 9h2" /></svg>,
+      },
+      {
+        key: 'nolimits',
+        label: '无限制模式',
+        hint: '提示词覆盖、免审批与危险命令豁免（默认关闭）',
+        icon: <svg {...ICON}><rect x="3" y="11" width="18" height="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 9.9-1" /></svg>,
+      },
       {
         key: 'appearance',
         label: '外观偏好',
@@ -746,17 +760,15 @@ export default function SettingsModal() {
           <p className={T_META}>包括 API 配置、聊天记录和偏好设置，都会被清空。</p>
           <SettingsButton
             variant="danger"
-            onClick={() => {
-              if (confirm('确定要重置所有设置吗？此操作不可撤销！')) {
-                if (confirm('再次确认：所有数据将被清空，包括 API 配置、聊天记录和偏好设置。')) {
-                  window.electronAPI.resetAll().then(() => {
-                    useConfigStore.getState().resetStore()
-                    useChatStore.getState().resetStore()
-                    localStorage.clear()
-                    window.location.reload()
-                  })
-                }
-              }
+            onClick={async () => {
+              if (!(await askConfirm({ message: '确定要重置所有设置吗？此操作不可撤销！', variant: 'danger' }))) return
+              if (!(await askConfirm({ message: '再次确认：所有数据将被清空，包括 API 配置、聊天记录和偏好设置。', variant: 'danger' }))) return
+              window.electronAPI.resetAll().then(() => {
+                useConfigStore.getState().resetStore()
+                useChatStore.getState().resetStore()
+                localStorage.clear()
+                window.location.reload()
+              })
             }}
           >
             重置所有设置
@@ -841,7 +853,6 @@ export default function SettingsModal() {
   const FEATURE_SECTIONS = [
     { id: 'settings-feature-update', label: '软件更新' },
     { id: 'settings-feature-entry', label: '功能入口' },
-    { id: 'settings-feature-nolimits', label: '无限制模式' },
     { id: 'settings-feature-browser', label: '内置浏览器' },
     { id: 'settings-feature-computer', label: '电脑操控' },
     { id: 'settings-feature-plugins', label: '插件' },
@@ -930,9 +941,6 @@ export default function SettingsModal() {
         />
       </SettingsSection>
 
-      {/* 无限制模式（no-limits）：破甲能力取自 dsh-purge，默认关闭 */}
-      <div id="settings-feature-nolimits"><NoLimitsSettingsSection /></div>
-
       {/* 内置浏览器：Agent 的 browser_* 工具窗口，可自动/手动显示 */}
       <BrowserSection />
 
@@ -988,6 +996,8 @@ export default function SettingsModal() {
         }
       >
         {activeTab === 'api' && <ApiConfigTab />}
+        {activeTab === 'prompts' && <CustomPromptsSettings />}
+        {activeTab === 'nolimits' && <NoLimitsSettingsSection />}
         {activeTab === 'appearance' && appearanceTab}
         {activeTab === 'editor' && editorTab}
         {activeTab === 'shortcuts' && shortcutsTab}

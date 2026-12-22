@@ -17,6 +17,8 @@ import PreviewPane from './PreviewPane'
 import type { UserPreferences } from '@/types'
 import { useI18n } from '@/i18n/useI18n'
 import { t as moduleT } from '@/i18n'
+import { promptText } from '@/services/prompts'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 // Files above this size get large-file editor settings (no word wrap / minimap)
 const LARGE_FILE_OPTIMIZE_BYTES = 10 * 1024 * 1024
@@ -310,14 +312,14 @@ export default function EditorContainer({ panelId }: EditorContainerProps) {
         { separator: true, label: '' },
         ...(selectedText ? [
           { label: moduleT('editor.aiActions'), disabled: true },
-          { label: moduleT('editor.aiExplain'), icon: '🤖', action: () => sendToAI('请解释以下代码的含义和功能：\n\n```' + ext + '\n' + selectedText + '\n```') },
-          { label: moduleT('editor.aiRefactor'), icon: '🔧', action: () => sendToAI('请对以下代码提供重构建议，优化其可读性和性能：\n\n```' + ext + '\n' + selectedText + '\n```') },
+          { label: moduleT('editor.aiExplain'), icon: '🤖', action: () => sendToAI(promptText('slash.explain', { language: ext, selection: selectedText })) },
+          { label: moduleT('editor.aiRefactor'), icon: '🔧', action: () => sendToAI(promptText('slash.refactor', { language: ext, selection: selectedText })) },
           { label: moduleT('editor.vibeReplace'), icon: '✨', action: () => vibeReplace(selectedText, ext) },
-          { label: moduleT('editor.aiTest'), icon: '🧪', action: () => sendToAI('请为以下代码生成单元测试：\n\n```' + ext + '\n' + selectedText + '\n```') },
-          { label: moduleT('editor.aiDocs'), icon: '📝', action: () => sendToAI('请为以下代码生成详细的文档注释（JSDoc/Docstring）：\n\n```' + ext + '\n' + selectedText + '\n```') },
-          { label: moduleT('editor.aiFix'), icon: '🩹', action: () => sendToAI('请检查以下代码中的问题并提供修复方案：\n\n```' + ext + '\n' + selectedText + '\n```') },
-          { label: moduleT('editor.aiOptimize'), icon: '⚡', action: () => sendToAI('请分析以下代码的性能瓶颈并提供优化方案：\n\n```' + ext + '\n' + selectedText + '\n```') },
-          { label: moduleT('editor.aiTranslate'), icon: '🌐', action: () => sendToAI('请将以下代码中的中文注释和字符串翻译为英文：\n\n```' + ext + '\n' + selectedText + '\n```') },
+          { label: moduleT('editor.aiTest'), icon: '🧪', action: () => sendToAI(promptText('slash.test', { language: ext, selection: selectedText })) },
+          { label: moduleT('editor.aiDocs'), icon: '📝', action: () => sendToAI(promptText('slash.docs', { language: ext, selection: selectedText })) },
+          { label: moduleT('editor.aiFix'), icon: '🩹', action: () => sendToAI(promptText('slash.fix', { language: ext, selection: selectedText })) },
+          { label: moduleT('editor.aiOptimize'), icon: '⚡', action: () => sendToAI(promptText('slash.perf', { language: ext, selection: selectedText })) },
+          { label: moduleT('editor.aiTranslate'), icon: '🌐', action: () => sendToAI(promptText('editor.aiTranslate', { language: ext, selection: selectedText })) },
         ] : []),
         ...(selectedText ? [{ separator: true, label: '' }] : []),
         { label: moduleT('editor.commandPalette'), shortcut: 'Ctrl+Shift+P', action: () => openCommandPalette() },
@@ -363,10 +365,13 @@ export default function EditorContainer({ panelId }: EditorContainerProps) {
 
   // Revert the diffed file to its pre-AI-edit checkpoint, then open the reverted
   // file in a normal tab (openFile closes the diff view).
-  const handleDiffRevert = useCallback(() => {
+  const handleDiffRevert = useCallback(async () => {
     const diff = useEditorStore.getState().activeDiff
     if (!diff?.checkpointId) return
-    if (!window.confirm(`确定要回退 "${diff.fileName}" 的 AI 改动吗？此操作会恢复到 AI 修改之前的内容。`)) return
+    if (!(await askConfirm({
+      message: `确定要回退 "${diff.fileName}" 的 AI 改动吗？此操作会恢复到 AI 修改之前的内容。`,
+      variant: 'warning',
+    }))) return
     useChatStore.getState().revertCheckpoint(diff.checkpointId)
       .then(() => {
         window.dispatchEvent(new CustomEvent('ourcode:file-changed', { detail: diff.path }))
@@ -377,11 +382,14 @@ export default function EditorContainer({ panelId }: EditorContainerProps) {
 
   // Restore an already-reverted file from the diff view — writes the AI version
   // captured at revert time back to disk, then reopens the file in a normal tab.
-  const handleDiffRestore = useCallback(() => {
+  const handleDiffRestore = useCallback(async () => {
     const diff = useEditorStore.getState().activeDiff
     if (!diff?.restoreSessionId || !diff?.restorePath) return
     const { restoreSessionId: sessionId, restorePath: path } = diff
-    if (!window.confirm(`确定要恢复 "${diff.fileName}" 的 AI 改动吗？此操作会把回退前 AI 写入的版本写回磁盘。`)) return
+    if (!(await askConfirm({
+      message: `确定要恢复 "${diff.fileName}" 的 AI 改动吗？此操作会把回退前 AI 写入的版本写回磁盘。`,
+      variant: 'warning',
+    }))) return
     useChatStore.getState().restoreRevertedPath(sessionId, path)
       .then((ok) => {
         if (!ok) {

@@ -31,7 +31,7 @@ const PRESET_LABEL_KEYS: Record<NoLimitsPresetId, TranslationKey> = {
 const LAYERS: NoLimitsLayer[] = ['prompt', 'permissions', 'dangerGuard']
 
 /**
- * 设置 → 功能 → 无限制模式（no-limits）。
+ * 设置 → 无限制模式（no-limits）。
  *
  * dsh-purge 破甲能力在 OurCode-ide 里的开关面板：总开关默认关闭，打开后三层
  * （提示词覆盖 / 免审批 / 危险命令豁免）各自独立。面板自带还原入口——关掉总开关

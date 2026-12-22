@@ -1,6 +1,6 @@
 // IPC Channel Constants
 
-import { ModelParams } from './types'
+import { ModelParams, CustomPromptOverrides } from './types'
 import { DEFAULT_CLIENT_SIMULATION_PRESET, getClientSimulationPreset } from './clientSimulation'
 
 export const IPC_CHANNELS = {
@@ -199,6 +199,7 @@ const DEFAULT_SIMULATION_PRESET = (() => {
     preset: DEFAULT_CLIENT_SIMULATION_PRESET,
     userAgent: preset?.userAgent ?? '',
     headers: { ...(preset?.headers ?? {}) },
+    systemPrompt: preset?.systemPrompt ?? '',
   }
 })()
 
@@ -224,6 +225,7 @@ export const DEFAULT_PREFERENCES = {
   clientSimulationPreset: DEFAULT_SIMULATION_PRESET.preset,
   clientSimulationUserAgent: DEFAULT_SIMULATION_PRESET.userAgent,
   clientSimulationHeaders: DEFAULT_SIMULATION_PRESET.headers as Record<string, string>,
+  clientSimulationSystemPrompt: DEFAULT_SIMULATION_PRESET.systemPrompt,
   /** Model wire log: append one redacted JSONL line per request event under
    *  <userData>/wire-logs/<session>.jsonl — the replayable record used to
    *  debug agent turns (request bytes → retries → response bytes). */
@@ -277,6 +279,8 @@ export const DEFAULT_PREFERENCES = {
   computerUsePostActionMs: 300,
   /** 截图帧保留分钟数（默认 30）。 */
   computerUseKeepFramesMin: 30,
+  /** 自定义提示词覆盖表（空 = 全部使用内置默认）。 */
+  customPrompts: {} as CustomPromptOverrides,
 }
 
 // Free model keywords

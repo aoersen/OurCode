@@ -5,6 +5,7 @@ import { useI18n } from '@/i18n/useI18n'
 import { listSkills, type SkillInfo } from '@/services/skills/skillManager'
 import type { TranslationKey } from '@/i18n'
 import type { UsageDailyRow, UsageEventCategory, UsageRankRow, UsageRecentRow } from '@/types'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 /**
  * Usage statistics panel (sidebar tab): a dashboard of what the AI assistant has
@@ -83,7 +84,7 @@ export default function UsagePanel({ embedded = false }: { embedded?: boolean })
   }, [])
 
   const handleClear = useCallback(async () => {
-    if (!confirm(t('usage.clearConfirm'))) return
+    if (!(await askConfirm({ message: t('usage.clearConfirm'), variant: 'danger' }))) return
     setClearing(true)
     await clear()
     setClearing(false)

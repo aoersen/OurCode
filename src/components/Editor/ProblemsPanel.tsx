@@ -5,6 +5,7 @@ import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
 import type { TranslationKey } from '@/i18n'
+import { promptText } from '@/services/prompts'
 
 const SEVERITY_STYLE: Record<ProblemSeverity, { icon: string; color: string }> = {
   error: { icon: '✕', color: '#f48771' },
@@ -41,9 +42,12 @@ export default function ProblemsPanel() {
     if (chatStore.activeSessionId) {
       chatStore.sendMessage(
         chatStore.activeSessionId,
-        `（解释并修复）文件 ${target.filePath} 第 ${target.line} 行有${label}:\n\n` +
-        `> ${target.message}\n\n` +
-        `请解释原因并给出修复方案。如果有修复后的代码，请用代码块输出。`
+        promptText('ui.problemExplainFix', {
+          filePath: target.filePath,
+          line: target.line,
+          severity: label,
+          message: target.message,
+        }),
       )
     }
     useUIStore.getState().toggleChat()

@@ -171,8 +171,13 @@ describe('buildModelsUrl', () => {
     expect(buildModelsUrl('https://my-resource.openai.azure.com', 'azure')).toBe('https://my-resource.openai.azure.com/openai/deployments?api-version=2024-06-01')
   })
 
-  it('anthropic: returns null (no public model-list endpoint)', () => {
-    expect(buildModelsUrl('https://api.anthropic.com', 'anthropic')).toBeNull()
+  it('anthropic: builds /v1/models (official) and /anthropic/v1/models (gateway)', () => {
+    expect(buildModelsUrl('https://api.anthropic.com', 'anthropic')).toBe('https://api.anthropic.com/v1/models')
+    expect(buildModelsUrl('https://api.anthropic.com/v1', 'anthropic')).toBe('https://api.anthropic.com/v1/models')
+    expect(buildModelsUrl('http://gateway:8000/anthropic/v1', 'anthropic')).toBe('http://gateway:8000/anthropic/v1/models')
+    expect(buildModelsUrl('http://gateway:8000', 'anthropic')).toBe('http://gateway:8000/anthropic/v1/models')
+    expect(buildModelsUrl('http://host/anthropic/v1/messages', 'anthropic')).toBe('http://host/anthropic/v1/models')
+    expect(buildModelsUrl('http://host/v1/models', 'anthropic')).toBe('http://host/v1/models')
   })
 })
 

@@ -5,6 +5,7 @@ import { useUIStore } from '@/stores/uiStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { useI18n } from '@/i18n/useI18n'
 import { askText } from '@/components/Common/PromptDialog'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 // Module-level clipboard for file copy/cut operations
 const fileClipboard: { path: string | null; action: 'copy' | 'cut' | null } = { path: null, action: null }
@@ -76,7 +77,7 @@ function FileTreeNode({
         label: t('common.delete'),
         icon: '',
         action: async () => {
-          if (confirm(t('sidebar.deleteConfirm', { name: entry.name }))) {
+          if (await askConfirm({ message: t('sidebar.deleteConfirm', { name: entry.name }), variant: 'danger' })) {
             await window.electronAPI.delete(entry.path)
             onRefresh?.()
           }

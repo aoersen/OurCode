@@ -4,6 +4,7 @@
  */
 import { v4 as uuidv4 } from 'uuid'
 import { sendLLMRequest } from '@/services/llm/LLMClient'
+import { promptText } from '@/services/prompts'
 import { ApiConfigGroup, UsageEvent } from '@/types'
 
 export interface ArenaResult {
@@ -46,7 +47,7 @@ export async function runArenaPrompt(
         const req = {
           model,
           messages: [
-            { role: 'system' as const, content: 'You are a helpful AI coding assistant. Answer concisely and directly.' },
+            { role: 'system' as const, content: promptText('system.arena') },
             { role: 'user' as const, content: prompt },
           ],
           stream: false,

@@ -10,6 +10,7 @@ import {
   type SessionFileChanges,
 } from '@/services/fileChangeHistory'
 import { usePanelActive } from './panelActivity'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 /** Format time for session headers */
 function formatTime(ts: number): string {
@@ -234,7 +235,10 @@ export default function FileChangesPanel({ projectPath }: FileChangesPanelProps)
     const checkpoint = findCheckpointForChange(useChatStore.getState().checkpoints, change)
 
     if (checkpoint) {
-      if (confirm(`确定要回退 "${change.fileName}" 的 AI 改动吗？此操作会恢复到 AI 修改之前的内容。`)) {
+      if (await askConfirm({
+        message: `确定要回退 "${change.fileName}" 的 AI 改动吗？此操作会恢复到 AI 修改之前的内容。`,
+        variant: 'warning',
+      })) {
         const res = await revertCheckpoint(checkpoint.id)
         if (res?.ok) {
           // 一个检查点可能覆盖多个文件 —— 整组重拉，让所有受影响的行都
@@ -252,7 +256,10 @@ export default function FileChangesPanel({ projectPath }: FileChangesPanelProps)
   }
 
   const handleRestore = async (change: FileChange) => {
-    if (!confirm(`确定要恢复 "${change.fileName}" 的 AI 改动吗？此操作会把回退前 AI 写入的版本写回磁盘。`)) return
+    if (!(await askConfirm({
+      message: `确定要恢复 "${change.fileName}" 的 AI 改动吗？此操作会把回退前 AI 写入的版本写回磁盘。`,
+      variant: 'warning',
+    }))) return
     try {
       const res = await window.electronAPI.checkpointRestore(change.sessionId, [change.filePath])
       if (res?.ok && (res?.restored ?? 0) > 0) {

@@ -19,6 +19,8 @@ import {
 } from '@/editor/modelRegistry'
 import type { FileStreamChunk } from '@shared/types'
 import { configureClientSimulation } from '@/services/llm/clientSimulation'
+import { resolveClientSimulationSystemPrompt } from '@shared/clientSimulation'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 // Files larger than this ask for confirmation before opening (they take a lot
 // of memory — a few hundred MB of text needs GBs of RAM in the editor model).
@@ -305,7 +307,7 @@ async function streamFileIntoModel(path: string, model: MonacoTypes.editor.IText
     if (stream.totalBytes > LARGE_FILE_CONFIRM_BYTES) {
       const mb = Math.round(stream.totalBytes / (1024 * 1024))
       const message = `此文件较大（约 ${mb} MB）。将以纯文本模式打开（无语法高亮）并完整加载，可能占用较多内存，确定打开吗？`
-      if (!window.confirm(message)) {
+      if (!(await askConfirm({ message, variant: 'warning' }))) {
         await window.electronAPI.closeFileStream(stream.id)
         useEditorStore.getState().closeFileGlobally(path)
         return
@@ -1172,6 +1174,7 @@ configureClientSimulation(() => {
     enabled: prefs.clientSimulationEnabled === true,
     userAgent: prefs.clientSimulationUserAgent ?? '',
     headers: prefs.clientSimulationHeaders ?? {},
+    systemPrompt: resolveClientSimulationSystemPrompt(prefs),
   }
 })
 

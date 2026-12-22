@@ -3,6 +3,7 @@ import { useChatStore, isGhostSession, sessionLastUserActivity, sessionMessageCo
 import { useConfigStore } from '@/stores/configStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useI18n } from '@/i18n/useI18n'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 import { summarizeTask, roleLabel } from '@/services/office/mapping'
 import { buildTaskRequests } from '@/services/office/taskRequests'
 import { listPhaseCheckpoints, rollbackToPhase, sanitizeLabel, isGitRepo } from '@/services/targetMode/phaseCheckpoint'
@@ -232,7 +233,10 @@ export default function OfficeProjectsPanel() {
         return
       }
       const when = mine.createdAt ? `\n${mine.createdAt}` : ''
-      if (!window.confirm(`${t('office.rbConfirm', { label: mine.label })}${when}\n\n${t('office.rbWarn')}`)) return
+      if (!(await askConfirm({
+        message: `${t('office.rbConfirm', { label: mine.label })}${when}\n\n${t('office.rbWarn')}`,
+        variant: 'warning',
+      }))) return
       const res = await rollbackToPhase(root, mine.tag)
       if (res.ok) {
         useUIStore.getState().showNotification(t('office.rbDone', { branch: res.branch ?? '' }), 'success')

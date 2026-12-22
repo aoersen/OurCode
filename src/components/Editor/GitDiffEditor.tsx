@@ -5,6 +5,7 @@ import { useI18n } from '@/i18n/useI18n'
 import { parseGitDiff, buildChangePatch, buildHunkPatch, findHunkForChange, DiffChangeRange } from '@/utils/gitDiff'
 import { runGitCommand, fetchGitDiffSides, notifyGitChanged } from '@/services/git'
 import { applyPatchArgs } from '@/utils/gitPatch'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 type ChangeAction = 'revert' | 'stage' | 'unstage'
 
@@ -323,7 +324,7 @@ export default function GitDiffEditor({ diff, onClose }: GitDiffEditorProps) {
   const handleRevertAll = useCallback(async () => {
     const { repoFile: file, untracked: untrackedNow, isStaged: stagedNow } = stateRef.current
     if (untrackedNow) return // untracked files have nothing to revert to
-    if (!window.confirm(t('git.revertAllConfirm', { file }))) return
+    if (!(await askConfirm({ message: t('git.revertAllConfirm', { file }), variant: 'warning' }))) return
     setNotice(null)
     setBusy(true)
     try {

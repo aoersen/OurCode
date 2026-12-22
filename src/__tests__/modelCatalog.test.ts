@@ -46,6 +46,14 @@ describe('catalog lookup', () => {
     expect(getCatalogModel('deepseek-flash@2026-10-17')!.id).toBe('deepseek-flash')
   })
 
+  it('resolves current Claude ids with 1M context and 128K output', () => {
+    const opus5 = getCatalogModel('claude-opus-5')!
+    expect(opus5.name).toBe('Claude Opus 5')
+    expect(opus5.contextWindow).toBe(1_000_000)
+    expect(opus5.maxOutputTokens).toBe(128_000)
+    expect(opus5.capabilities).toContain('reasoning')
+  })
+
   it('reads multimodal flags for the named small vendors', () => {
     const longcat = getCatalogModel('LongCat-2.5-Preview')!
     expect(longcat.contextWindow).toBe(1_048_576)

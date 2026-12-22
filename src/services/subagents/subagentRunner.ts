@@ -26,12 +26,12 @@ import { buildSkillIndex, listSkills } from '@/services/skills/skillManager'
 import { loadAgentDefinition, SubagentGuard, resolveAllowedRoot, failClosedDefinition, isGenericAgentDefinition } from '@/services/subagents/subagentDefinitions'
 import { subagentStatusLabel, mergeWriteScopes, resolveSubagentModel, sanitizeModelName } from '@/services/subagents/subagentReport'
 import { useChatStore, setWireContextForRun, mcpAndSkillsGuidelines } from '@/stores/chatStore'
-import { pickPrompt, promptLang } from '@/services/prompts'
+import { pickPrompt, promptLang, promptText } from '@/services/prompts'
 import { inboundSenderTitle } from '@/utils/inboundMessage'
 import { useConfigStore } from '@/stores/configStore'
 import { useEditorStore } from '@/stores/editorStore'
 import { getFileContent } from '@/editor/modelRegistry'
-import type { LLMToolCall, SubAgentProgress, SubAgentProgressStep, UsageEvent } from '@/types'
+import type { LLMToolCall, SubAgentProgress, SubAgentProgressStep, ThinkingBlock, UsageEvent } from '@/types'
 import { resolveThinkingLevel, DEFAULT_MODEL_PARAMS } from '@/types'
 
 const MAX_SUBAGENT_ITERATIONS = 10
@@ -99,18 +99,11 @@ async function buildSubSystemPrompt(opts: SubAgentOptions, defSystemPrompt: stri
   const rootPath = opts.projectPath
   let prompt = defSystemPrompt
   const date = new Date().toLocaleDateString(promptLang() === 'en' ? 'en-US' : 'zh-CN')
-  prompt += pickPrompt(
-    `\n\n<subagent_environment>
-工作区路径: ${rootPath || '(无)'}
-平台: ${navigator.platform}
-当前日期: ${date}
-</subagent_environment>`,
-    `\n\n<subagent_environment>
-Workspace path: ${rootPath || '(none)'}
-Platform: ${navigator.platform}
-Current date: ${date}
-</subagent_environment>`,
-  )
+  prompt += '\n\n' + promptText('subagent.environment', {
+    rootPath: rootPath || pickPrompt('(无)', '(none)'),
+    platform: navigator.platform,
+    date,
+  })
 
   // Current open file (live from the editor model), so the subagent can work
   // on what the user is looking at
@@ -130,20 +123,7 @@ Current date: ${date}
   // 把配置写进 Claude Code 等外部工具。
   prompt += mcpAndSkillsGuidelines()
 
-  prompt += pickPrompt(
-    `\n\n<subagent_rules>
-- 自主完成任务：使用工具（读取/搜索/编辑文件、执行命令）推进，不要向用户请求确认。
-- 不要调用 submit_plan、ask_user_question、manage_todo、run_subagent 等控制类工具。
-- 修改文件时用 edit_file 尽量精确，不要破坏无关代码。
-- 任务完成后，以简洁的结构化摘要报告：完成了什么、修改了哪些文件、遗留问题。报告不超过 8 行，只写结论与关键事实，不要复述过程。
-</subagent_rules>`,
-    `\n\n<subagent_rules>
-- Complete the task autonomously: make progress with tools (read/search/edit files, run commands) and do not ask the user for confirmation.
-- Do not call control-plane tools such as submit_plan, ask_user_question, manage_todo, or run_subagent.
-- Prefer precise edit_file changes; do not break unrelated code.
-- When done, report a concise structured summary: what you completed, which files you changed, and any remaining issues. Keep the report within 8 lines — conclusions and key facts only, no process narration.
-</subagent_rules>`,
-  )
+  prompt += '\n\n' + promptText('subagent.rules')
   return prompt
 }
 
@@ -349,7 +329,14 @@ export async function runSubAgent(opts: SubAgentOptions): Promise<string> {
     const guard = new SubagentGuard(guardDef, opts.projectPath)
 
     const systemPrompt = await buildSubSystemPrompt(opts, def.systemPrompt)
-    const messages: Array<{ role: 'system' | 'user' | 'assistant' | 'tool'; content: string; toolCalls?: LLMToolCall[]; toolCallId?: string }> = [
+    const messages: Array<{
+      role: 'system' | 'user' | 'assistant' | 'tool'
+      content: string
+      thinking?: string
+      thinkingBlocks?: ThinkingBlock[]
+      toolCalls?: LLMToolCall[]
+      toolCallId?: string
+    }> = [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: opts.task },
     ]
@@ -387,6 +374,8 @@ export async function runSubAgent(opts: SubAgentOptions): Promise<string> {
         messages: messages.map((m) => ({
           role: m.role,
           content: m.content,
+          thinking: m.thinking,
+          thinkingBlocks: m.thinkingBlocks,
           toolCalls: m.toolCalls,
           toolCallId: m.toolCallId,
         })),
@@ -406,6 +395,7 @@ export async function runSubAgent(opts: SubAgentOptions): Promise<string> {
       let fullContent = ''
       let toolCalls: LLMToolCall[] = []
       let roundThinking = ''
+      let roundThinkingBlocks: ThinkingBlock[] = []
       let lastThinkingPush = 0
       let roundTokensIn = 0
       let roundTokensOut = 0
@@ -430,6 +420,7 @@ export async function runSubAgent(opts: SubAgentOptions): Promise<string> {
             }
           }
           if (chunk.content) fullContent += chunk.content
+          if (chunk.thinkingBlocks?.length) roundThinkingBlocks = chunk.thinkingBlocks
           if (chunk.toolCalls) toolCalls = chunk.toolCalls
           // Usage is the request's cumulative total (providers repeat it on
           // the final chunk) — overwrite THIS round's counters, don't add
@@ -476,7 +467,13 @@ export async function runSubAgent(opts: SubAgentOptions): Promise<string> {
         break
       }
 
-      messages.push({ role: 'assistant', content: fullContent, toolCalls })
+      messages.push({
+        role: 'assistant',
+        content: fullContent,
+        thinking: roundThinking || undefined,
+        thinkingBlocks: roundThinkingBlocks.length ? roundThinkingBlocks : undefined,
+        toolCalls,
+      })
 
       for (const raw of toolCalls) {
         const tc: ToolCall = {

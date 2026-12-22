@@ -11,6 +11,7 @@
  * reconcileMcpGrantServers 负责在员工运行启动时对账，缺失项由调用方提示。
  */
 import type { McpGrantSpec } from '@/services/subagents/subagentDefinitions'
+import { pickPrompt, promptText } from '@/services/prompts'
 
 /** 项目内相对路径（UI 保存与测试共用）。 */
 export const COMPANY_CONFIG_REL_PATH = '.ourcode/company.json'
@@ -134,11 +135,9 @@ export async function reconcileMcpGrantServers(opts: {
 /** 对账结果 → 注入员工动态上下文的告警块（空数组返回空串）。 */
 export function buildMcpGrantWarning(missing: string[]): string {
   if (missing.length === 0) return ''
-  return (
-    `\n\n<mcp_grant_warning>角色授权清单中的 MCP 服务器 ${missing.join('、')} 未在当前 MCP 目录中找到` +
-    `（可能已改名、已删除或未刷新 MCP 面板），相关工具本次不可用；` +
-    `任务依赖它时请如实回报总监，由用户检查 mcp_config.json 或公司看板的「MCP 分配」。</mcp_grant_warning>`
-  )
+  return '\n\n' + promptText('context.mcpGrantWarning', {
+    servers: missing.join(pickPrompt('、', ', ')),
+  })
 }
 
 /**

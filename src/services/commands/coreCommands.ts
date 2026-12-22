@@ -13,6 +13,7 @@ import { useRecentFilesStore } from '@/stores/recentFilesStore'
 import { useDebugStore } from '@/stores/debugStore'
 import { toggleNoLimits } from '@/stores/noLimitsStore'
 import { t } from '@/i18n'
+import { promptText } from '@/services/prompts'
 
 /** Trigger a Monaco command on the focused editor. */
 function runEditorCommand(command: string): void {
@@ -133,7 +134,7 @@ export function registerCoreCommands(): void {
       if (!selection) return
       ensureChatSession()
       const chat = useChatStore.getState()
-      if (chat.activeSessionId) chat.sendMessage(chat.activeSessionId, `解释这段代码:\n\n\`\`\`\n${selection}\n\`\`\``)
+      if (chat.activeSessionId) chat.sendMessage(chat.activeSessionId, promptText('ui.explainSelection', { selection }))
       if (!useUIStore.getState().isChatVisible) useUIStore.getState().toggleChat()
     },
   })

@@ -1,6 +1,7 @@
 import { useChatStore } from '@/stores/chatStore'
 import { useI18n } from '@/i18n/useI18n'
 import { askText } from '@/components/Common/PromptDialog'
+import { askConfirm } from '@/components/Common/confirmDialogRequest'
 
 interface HistoryEditorProps {
   sessionId: string
@@ -31,8 +32,8 @@ export default function HistoryEditor({ sessionId, isExpanded, onToggle }: Histo
     regenerateFromMessage(sessionId, msgId)
   }
 
-  const handleDelete = (msgId: string) => {
-    if (confirm(t('chat.deleteHistoryConfirm'))) {
+  const handleDelete = async (msgId: string) => {
+    if (await askConfirm({ message: t('chat.deleteHistoryConfirm'), variant: 'danger' })) {
       deleteMessage(sessionId, msgId)
     }
   }

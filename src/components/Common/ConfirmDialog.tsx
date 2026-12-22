@@ -1,19 +1,25 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useId, useRef } from 'react'
+import ModalPortal from './ModalPortal'
+import Button from './Button'
 import { useI18n } from '@/i18n/useI18n'
+import type { ConfirmVariant } from './confirmDialogRequest'
 
-interface ConfirmDialogProps {
-  isOpen: boolean
-  title: string
+export interface ConfirmDialogProps {
+  title?: string
   message: string
   confirmText?: string
   cancelText?: string
-  variant?: 'danger' | 'warning' | 'info'
+  variant?: ConfirmVariant
   onConfirm: () => void
   onCancel: () => void
 }
 
+/**
+ * In-app confirmation dialog, driven by `askConfirm()` through
+ * ConfirmDialogHost. Portaled to <body> so a backdrop-filter ancestor (glass
+ * panels) can't clip it or re-anchor its fixed overlay.
+ */
 export default function ConfirmDialog({
-  isOpen,
   title,
   message,
   confirmText,
@@ -23,59 +29,61 @@ export default function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   const confirmRef = useRef<HTMLButtonElement>(null)
+  const titleId = useId()
+  const messageId = useId()
   const t = useI18n()
-  const resolvedConfirm = confirmText ?? t('common.confirm')
-  const resolvedCancel = cancelText ?? t('common.cancel')
 
   useEffect(() => {
-    if (isOpen) {
-      confirmRef.current?.focus()
-    }
-  }, [isOpen])
-
-  useEffect(() => {
-    if (!isOpen) return
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel()
-      if (e.key === 'Enter') onConfirm()
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, onConfirm, onCancel])
-
-  if (!isOpen) return null
-
-  const variantStyles = {
-    danger: 'bg-[#F48771] hover:bg-[#f48771]/90',
-    warning: 'bg-[#CCA700] hover:bg-[#cca700]/90',
-    info: 'bg-nova-accent hover:opacity-90',
-  }
+    confirmRef.current?.focus()
+  }, [])
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={resolvedConfirm} className="fixed inset-0 z-[200] flex items-center justify-center bg-black/50 backdrop-blur-sm">
-      <div className="glass-modal rounded-xl shadow-2xl w-full max-w-md mx-4 animate-fade-in">
-        <div className="p-5">
-          <h3 className="text-lg font-semibold text-nova-text-primary mb-2">{title}</h3>
-          <p className="text-nova-text-secondary text-sm">{message}</p>
-        </div>
-        <div className="flex justify-end gap-3 px-5 pb-5">
-          <button
-            onClick={onCancel}
-            className="px-4 py-2 text-sm rounded-lg bg-nova-hover text-nova-text-secondary hover:text-nova-text-primary transition-colors"
-          >
-            {resolvedCancel}
-          </button>
-          <button
-            ref={confirmRef}
-            onClick={onConfirm}
-            className={`px-4 py-2 text-sm rounded-lg text-white transition-colors ${variantStyles[variant]}`}
-          >
-            {resolvedConfirm}
-          </button>
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[300] flex items-center justify-center bg-black/50 backdrop-blur-sm"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) onCancel()
+        }}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={title ? titleId : undefined}
+          aria-label={title ? undefined : t('common.confirm')}
+          aria-describedby={messageId}
+          data-testid="confirm-dialog"
+          className="glass-modal rounded-xl shadow-2xl w-full max-w-md mx-4 animate-fade-in flex max-h-[80vh] flex-col"
+        >
+          <div className="px-5 pt-5 pb-4 overflow-y-auto">
+            {title && (
+              <h3 id={titleId} className="text-base font-semibold text-nova-text-primary mb-2">
+                {title}
+              </h3>
+            )}
+            <p
+              id={messageId}
+              className={`text-sm whitespace-pre-line break-words leading-relaxed ${
+                title ? 'text-nova-text-secondary' : 'text-nova-text-primary'
+              }`}
+            >
+              {message}
+            </p>
+          </div>
+          <div className="flex justify-end gap-2 px-5 py-4 shrink-0">
+            <Button variant="secondary" onClick={onCancel} data-testid="confirm-dialog-cancel">
+              {cancelText ?? t('common.cancel')}
+            </Button>
+            <Button
+              ref={confirmRef}
+              variant={variant === 'danger' ? 'danger' : 'primary'}
+              onClick={onConfirm}
+              data-testid="confirm-dialog-confirm"
+            >
+              {confirmText ?? t('common.confirm')}
+            </Button>
+          </div>
         </div>
       </div>
-    </div>
+    </ModalPortal>
   )
 }
